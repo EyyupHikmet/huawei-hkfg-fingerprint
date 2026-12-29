@@ -89,23 +89,17 @@ class Dialogs(unittest.TestCase):
             if not GLib.MainContext.default().iteration(False):
                 time.sleep(0.002)
 
-    def settle(self):
-        """Let a new dialog finish opening. The one fixed pause in these tests.
-
-        libadwaita 1.5 ignores close() on a dialog that was only just presented,
-        and nothing tells when it is ready.
-        """
-        end = time.monotonic() + 0.1
-        while time.monotonic() < end:
-            if not GLib.MainContext.default().iteration(False):
-                time.sleep(0.002)
-
     def click(self, label):
-        self.settle()
+        """Clicks once, when the button is on screen.
+
+        On a dialog that is still opening, an alert's button would send its
+        response but leave the alert open.
+        """
         root = self.window.get_visible_dialog() or self.window
         button = next(w for w in widgets(root)
                       if isinstance(w, Gtk.Button) and w.get_label() == label)
         self.assertTrue(button.get_visible())
+        self.wait(button.get_mapped)
         button.emit("clicked")
 
     def start(self, enroll):
@@ -144,16 +138,36 @@ class Dialogs(unittest.TestCase):
             self.start(False)
         self.scan(True, True, True)
 
-    def close_window(self):
-        """Closes the open dialog, or the window itself if there is none."""
-        self.settle()
-        self.window.close()
+    def close_with(self, request):
+        """Calls request() until the visible dialog closes.
+
+        libadwaita 1.5 ignores it while the dialog is still opening, so it is
+        repeated, but never once the dialog has closed.
+        """
+        dialog, closed = self.window.get_visible_dialog(), []
+        handler = dialog.connect("closed", closed.append)
+        again = 0
+
+        def gone():
+            nonlocal again
+            if self.window.get_visible_dialog() is not dialog:
+                return True
+            if not closed and time.monotonic() >= again:
+                request()
+                again = time.monotonic() + 0.1
+            return False
+        self.wait(gone)
+        dialog.disconnect(handler)
 
     def close(self):
-        self.settle()
-        dialog = self.window.get_visible_dialog()
-        dialog.close()
-        self.wait(lambda: self.window.get_visible_dialog() is not dialog)
+        self.close_with(self.window.get_visible_dialog().close)
+
+    def close_window(self):
+        """Closes the open dialog, or the window itself if there is none."""
+        if self.window.get_visible_dialog():
+            self.close_with(self.window.close)
+        else:
+            self.window.close()
 
     def shows(self, title, text=None, button=None):
         page = self.dialog.page
