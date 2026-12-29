@@ -69,15 +69,18 @@ def operate(kind, finger):
 
 
 def delete_unsafe(finger):
-    deleted = None
+    deleted, state = None, "is still active"
     try:
         deleted = operate("delete", finger)
+    except KeyboardInterrupt:
+        state = "may still be active"  # the delete may have gone through
+        raise
     finally:  # also after an error or Ctrl+C, which main() turns into the exit code
         if deleted:
             print("UNSAFE: a different finger matched, so this fingerprint was deleted.",
                   file=sys.stderr)
         else:
-            print("UNSAFE: a different finger matched, and this fingerprint is still active. "
+            print(f"UNSAFE: a different finger matched, and this fingerprint {state}. "
                   f"Delete it now:\n  hkfg-fingerprint delete {finger}", file=sys.stderr)
 
 

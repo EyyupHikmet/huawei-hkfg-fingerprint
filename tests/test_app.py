@@ -32,6 +32,7 @@ def setUpModule():
     for target, name, new in (
             (fprint, "_proxy", blocked),
             (Gio.Subprocess, "new", blocked),
+            (Gio.Application, "send_notification", blocked),
             (fprint, "error_text", lambda e: e.message),
             (app.status, "collect", lambda: []),
             (app.status, "sudo_enabled", lambda: False),
@@ -204,7 +205,9 @@ class Dialogs(unittest.TestCase):
                 self.assertEqual(self.dev.calls[-3:],
                                  ["Claim", "DeleteEnrolledFinger", "Release"])
                 self.assertFalse(self.window.busy)
-                self.assertEqual(self.toasts, [])
+                self.assertEqual(
+                    self.toasts, ["A different finger matched, so the fingerprint was deleted"])
+                self.toasts.clear()
                 self.assertIsNone(self.alert())
 
     def test_unsafe_match_is_deleted_if_closed_before_release(self):
@@ -290,6 +293,79 @@ class Dialogs(unittest.TestCase):
                     self.dev.drain()
                     self.assertEqual(held, 0)
                     self.wait(lambda: self.window.get_visible_dialog() is None)
+
+    def test_result_with_the_window_closed(self):
+        for row in (False, True):
+            for error in ("denied", None):
+                with self.subTest(row=row, error=error):
+                    self.closed_window(row, error)
+
+    def closed_window(self, row, error):
+        self.window.destroy()
+        self.window = app.Window(application)
+        self.window.toast = self.toasts.append
+        self.window.present()
+        default, events = mock.Mock(), []
+        for name in ("hold", "send_notification", "release"):
+            getattr(default, name).side_effect = lambda *a, n=name: events.append(n)
+        default.get_dbus_connection().flush_sync.side_effect = \
+            lambda *_: events.append("flush")
+        with mock.patch.object(app.Gio.Application, "get_default", lambda: default), \
+                mock.patch.object(app.Gio, "Notification") as notification:
+            if row:
+                self.dev.names = [FINGER]
+                self.window.delete(FINGER)
+            else:
+                self.unsafe()
+                self.window.close()
+            self.window.close()
+            self.assertIsNone(self.window.get_application())
+            self.dev.reply()
+            self.dev.reply(error)
+            self.dev.drain()
+        self.assertEqual(events.count("hold"), events.count("release"))
+        self.assertEqual(self.toasts, [])
+        self.assertFalse(self.window.busy)
+        if error:
+            self.assertEqual(events[-3:], ["send_notification", "flush", "release"])
+            notification.new.assert_called_once_with("Fingerprint still active")
+            notification.new().set_body.assert_called_once_with(
+                "Right thumb couldn't be deleted. Open HKFG Fingerprint to try again.")
+            default.send_notification.assert_called_once_with(
+                "delete-failed", notification.new())
+        else:
+            self.assertNotIn("send_notification", events)
+
+    def test_delete_that_cannot_start(self):
+        default = mock.Mock()
+        self.start(False)
+        with mock.patch.object(app.Gio.Application, "get_default", lambda: default):
+            self.scan(True, True, True, release=False)
+            self.dev.reply()
+            with mock.patch.object(fprint, "Operation", side_effect=RuntimeError("broken")):
+                self.dev.reply()
+                self.shows("Fingerprint still active", "broken", "Try again")
+                self.close()
+                self.assertFalse(self.window.busy)
+                self.window.delete(FINGER)
+        self.assertEqual(self.toasts, ["broken"])
+        self.assertFalse(self.window.busy)
+        self.assertEqual(default.hold.call_count, 3)
+        self.assertEqual(default.release.call_count, 3)
+
+    def test_scan_that_cannot_start(self):
+        with mock.patch.object(fprint, "Operation", side_effect=RuntimeError("broken")):
+            with self.assertRaises(RuntimeError):
+                self.window.scan(FINGER, False)
+        self.assertFalse(self.window.busy)
+
+    def test_without_a_sensor(self):
+        self.window.device = None
+        self.window.delete(FINGER)
+        self.window.scan(FINGER, True)
+        self.assertEqual(self.toasts, ["The sensor isn't available"] * 2)
+        self.assertFalse(self.window.busy)
+        self.assertIsNone(self.window.get_visible_dialog())
 
     def test_app_runs_until_the_delete_is_done(self):
         for row in (True, False):
@@ -394,6 +470,31 @@ class Dialogs(unittest.TestCase):
                 else:
                     self.assertFalse(self.window.busy)
                     self.assertIsNone(self.alert())
+
+    def test_unreadable_list_after_enrolling(self):
+        text = "The new fingerprint may be active but hasn't been checked"
+        for completed, toasts in ((True, [text]), (False, [])):
+            with self.subTest(completed=completed):
+                self.toasts.clear()
+                self.window.refresh()
+                if completed:
+                    self.enroll()
+                else:
+                    self.start(True)
+                with mock.patch.object(fprint, "enrolled", side_effect=GLib.Error("gone")):
+                    self.close()
+                    self.dev.drain()
+                self.assertEqual(self.toasts, toasts)
+                self.assertIsNone(self.alert())
+
+    def test_unreadable_list_after_check_now(self):
+        self.unchecked()
+        self.click("Check now")
+        self.wait(lambda: isinstance(self.window.get_visible_dialog(), app.ScanDialog))
+        with mock.patch.object(fprint, "enrolled", side_effect=GLib.Error("gone")):
+            self.close()
+            self.dev.drain()
+        self.assertEqual(len(self.toasts), 1)
 
     def test_alert_waits_for_release(self):
         self.enroll()

@@ -12,15 +12,16 @@ DELETE = "hkfg-fingerprint delete left-thumb"
 DELETED = "UNSAFE: a different finger matched, so this fingerprint was deleted."
 
 
-def no_bus(*_args):
-    raise AssertionError("A test tried to reach the system bus")
+def blocked(*_args):
+    raise AssertionError("A test tried to reach the real system")
 
 
 class Cli(unittest.TestCase):
     def setUp(self):
-        p = mock.patch.object(fprint, "_proxy", no_bus)
-        p.start()
-        self.addCleanup(p.stop)
+        for target, name in ((fprint, "_proxy"), (cli.subprocess, "call")):
+            p = mock.patch.object(target, name, blocked)
+            p.start()
+            self.addCleanup(p.stop)
 
     def main(self, command, *results):
         """Run a command. Each result answers one call to operate."""
@@ -40,11 +41,12 @@ class Cli(unittest.TestCase):
         self.assertNotIn("still active", self.err)
 
     def test_failed_delete_says_still_active(self):
-        for failure, code in ((None, 1), (RuntimeError("no sensor"), 1),
-                              (KeyboardInterrupt(), 130)):
+        for failure, code, text in (
+                (None, 1, "is still active"), (RuntimeError("no sensor"), 1, "is still active"),
+                (KeyboardInterrupt(), 130, "may still be active")):
             with self.subTest(failure=failure):
                 self.assertEqual(self.main("check", *UNSAFE, failure), code)
-                self.assertIn("still active", self.err)
+                self.assertIn(text, self.err)
                 self.assertIn(DELETE, self.err)
                 self.assertNotIn("was deleted", self.err)
                 self.assertNotIn("Error: \n", self.err)
@@ -113,10 +115,10 @@ class Cli(unittest.TestCase):
         code, kinds = self.operate({}, [KeyboardInterrupt, None])
         self.assertEqual((code, kinds), (130, ["verify", "cancel"]))
 
-    def test_interrupted_delete_says_still_active(self):
+    def test_interrupted_delete_says_may_still_be_active(self):
         code, kinds = self.operate({"verify": UNSAFE[:]}, [None] * 4 + [KeyboardInterrupt, None])
         self.assertEqual((code, kinds[-2:]), (130, ["delete", "cancel"]))
-        self.assertIn("still active", self.err)
+        self.assertIn("may still be active", self.err)
         self.assertIn(DELETE, self.err)
 
 
