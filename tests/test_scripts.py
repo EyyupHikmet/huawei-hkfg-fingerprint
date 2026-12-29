@@ -24,8 +24,21 @@ def stub(folder, name, body):
 
 
 def run(args, **kwargs):
-    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, timeout=30, **kwargs)
+    if "input" not in kwargs:
+        kwargs["stdin"] = subprocess.DEVNULL
+    return subprocess.run(args, capture_output=True, text=True, timeout=30, **kwargs)
+
+
+def rewritten(name, root):
+    """A script's text with every absolute path moved under root, checked."""
+    text = re.sub(r"(?<![\w.$}*])/(usr|etc|var|lib|sys)\b",
+                  lambda m: f"{root}{m[0]}", (REPO / name).read_text())
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    code = re.sub(r'"\$\w+"', "X", code)
+    for path in re.findall(r"(?<![\w.$}*])/[A-Za-z][\w./-]*", code):
+        if path not in ("/dev/null", "/dev/gxfp") and not path.startswith(f"{root}/"):
+            raise AssertionError(f"{name} would touch {path}")
+    return text
 
 
 class Syntax(unittest.TestCase):
@@ -85,11 +98,103 @@ class ProvisionKeyRootCommand(unittest.TestCase):
         self.assertEqual(self.provision(False), "Run ./setup.sh first.\n")
 
 
+@NOT_ROOT
+class ProvisionKeyUpload(unittest.TestCase):
+    """Goes past the REPLACE prompt, so only with a stub tool and temporary paths."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = d = Path(temp.name)
+        self.save, self.dest = d / "save", d / "var/lib/fprintd/gxfp/key"
+        self.marker = self.save / "linux-psk.uploaded"
+        text = (REPO / "provision-key.sh").read_text()
+        for name, value in (("TOOL", d / "tool"), ("DEST", self.dest), ("SAVE", self.save)):
+            text, count = re.subn(rf"(?m)^{name}=.*$", f"{name}={value}", text)
+            self.assertEqual(count, 1)
+        text = text.replace("/var/lib/fprintd/gxfp\n", f"{self.dest.parent}\n")
+        text = text.replace("/dev/gxfp", "/dev/null")
+        self.assertNotRegex(text, rf"(?<!{d})/var/lib|/usr/local|/dev/gxfp|\$HOME")
+        write(d / "provision-key.sh", text)
+        write(d / "tool", f"""#!/bin/sh
+case $1 in
+  --build-bb010002) echo blob > "$2"; printf %032d 0 > "$4" ;;
+  --upload-bb010002) [ ! -e {self.marker} ] && [ -z "${{FAIL:-}}" ] ;;
+  *) exit 98 ;;
+esac
+""", 0o755)
+        stub(d / "bin", "sudo", f'case $1 in\n  sh|install|{d}/tool) exec "$@" ;;\n'
+             '  systemctl) exit 0 ;;\n  *) exit 99 ;;\nesac')
+        for name in ("systemctl", "sync"):
+            stub(d / "bin", name, "exit 0")
+
+    def provision(self, answer="", **env):
+        env.update(HOME=str(self.dir), PATH=f"{self.dir}/bin:/usr/bin:/bin")
+        return run(["sh", "provision-key.sh"], env=env, cwd=self.dir, input=answer)
+
+    def saved_key_message(self):
+        done = self.provision()
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn("REPLACE", done.stdout + done.stderr)
+        self.assertNotRegex(done.stderr.lower(), "delete|remove")
+        self.assertIn(f"  sudo install -D -m 0600 {self.save}/linux-psk.bin {self.dest} "
+                      "&& sudo systemctl restart fprintd\n", done.stderr)
+        return done.stderr
+
+    def test_saved_key_that_was_uploaded(self):
+        write(self.marker, "")  # left from another key, so it says nothing about this one
+        done = self.provision("REPLACE\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.marker.exists())
+        self.assertEqual(self.dest.read_bytes(), (self.save / "linux-psk.bin").read_bytes())
+        self.dest.unlink()
+        message = self.saved_key_message()
+        self.assertIn("The saved key is on the sensor.", message)
+        self.assertNotIn("known", message)
+
+    def test_failed_upload(self):
+        done = self.provision("REPLACE\n", FAIL="1")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"Keep the key in {self.save}", done.stderr)
+        self.assertIn("run this script again", done.stderr)
+        self.assertNotIn("Done", done.stdout)
+        self.assertTrue((self.save / "linux-psk.bin").exists())
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.dest.exists())
+        message = self.saved_key_message()
+        self.assertIn("It isn't known whether the saved key reached the sensor.", message)
+        self.assertIn("  hkfg-fingerprint enroll\n", message)
+        self.assertIn("before writing another key", message)
+        self.assertIn("https://github.com/EyyupHikmet/huawei-hkfg-fingerprint/issues", message)
+
+
+@NOT_ROOT
 class Uninstall(unittest.TestCase):
-    def test_removes_every_source_folder(self):
-        text = (REPO / "uninstall.sh").read_text()
-        for suffix in ("", ".old", ".discard"):
-            self.assertRegex(text, rf"rm -rf .*/usr/src/gxfp-0\.1\.0{re.escape(suffix)}(\s|$)")
+    def test_removes_what_dkms_leaves_behind(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d, "root")
+            write(Path(d, "uninstall.sh"), rewritten("uninstall.sh", root))
+            modules = [root / "lib/modules" / k / "updates/dkms" for k in ("1-generic", "2-generic")]
+            write(modules[0] / "gxfp.ko.zst", "")
+            write(modules[1] / "gxfp.ko", "")
+            write(modules[1] / "other.ko", "")
+            write(root / "var/lib/dkms/gxfp/0.1.0/source", "")
+            write(root / "var/lib/dkms/other/source", "")
+            write(root / "var/lib/fprintd/gxfp/psk_raw32.bin", "key")
+            for suffix in ("", ".old", ".discard"):
+                write(root / f"usr/src/gxfp-0.1.0{suffix}/a.c", "")
+            log = Path(d, "log")
+            stub(Path(d, "bin"), "id", "echo 0")
+            for name in ("pam-auth-update", "systemctl", "modprobe", "dkms"):
+                stub(Path(d, "bin"), name, "exit 0")
+            stub(Path(d, "bin"), "depmod", f'find "{root}" -name "gxfp.ko*" > "{log}"')
+            done = run(["sh", "uninstall.sh"], cwd=d, env={"PATH": f"{d}/bin:/usr/bin:/bin"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(log.read_text(), "", "depmod ran with the module still there")
+            left = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+        self.assertEqual(left, ["lib/modules/2-generic/updates/dkms/other.ko",
+                                "var/lib/dkms/other/source",
+                                "var/lib/fprintd/gxfp/psk_raw32.bin"])
 
 
 class Launcher(unittest.TestCase):
@@ -125,10 +230,7 @@ class InstallRoot(unittest.TestCase):
         for name in ("hkfg_fingerprint", "libexec", "data"):
             shutil.copytree(REPO / name, repo / name)
         self.script = repo / "libexec/install-root.sh"
-        text = re.sub(r"/(usr/src|usr/local|usr/share|etc|var/lib)\b",
-                      lambda m: f"{self.root}{m[0]}", self.script.read_text())
-        self.assert_contained(text)
-        self.script.write_text(text)
+        self.script.write_text(rewritten("libexec/install-root.sh", self.root))
 
         write(self.dir / "driver/kernel/new.c", "new")
         write(self.dir / "driver/build/libfprint/libfprint/libfprint-2.so.2.0.0", "lib")
@@ -142,22 +244,16 @@ class InstallRoot(unittest.TestCase):
              '  status) printf %s "${STATUS:-}" ;;\n'
              '  "${FAIL:-none}") exit 7 ;;\n'
              'esac')
-        for name in ("depmod", "chown", "make", "systemctl", "modprobe"):
+        for name in ("depmod", "chown", "make", "systemctl"):
             stub(bin_, name, "exit 0")
+        self.loaded = self.root / "sys/module/gxfp"
+        stub(bin_, "modprobe", f'mkdir -p "{self.loaded}"')
         stub(bin_, "modinfo", '[ -n "${INSTALLED:-}" ]')
         # KILL_RM stops the script partway through deleting a set-aside folder.
         stub(bin_, "rm", 'case "${KILL_RM:-}:$2" in\n'
              '  1:*0.1.0.*) [ ! -d "$2" ] || { /bin/rm -f "$2"/*; kill -9 $PPID; exit 1; } ;;\n'
              'esac\n'
              'exec /bin/rm "$@"')
-
-    def assert_contained(self, text):
-        """No absolute path in the copy may point outside the temporary folder."""
-        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
-        code = re.sub(r'"\$\w+"', "X", code)
-        for path in re.findall(r"(?<![\w.$}])/[A-Za-z][\w./-]*", code):
-            if path not in ("/dev/null", "/dev/gxfp"):
-                self.assertTrue(path.startswith(f"{self.root}/"), path)
 
     def install(self, **env):
         env["PATH"] = f"{self.dir}/bin:/usr/bin:/bin"
@@ -223,6 +319,14 @@ class InstallRoot(unittest.TestCase):
         calls = self.log.read_text().splitlines()
         self.assertIn("build -m gxfp -v 0.1.0 --force", calls)
         self.assertIn("install -m gxfp -v 0.1.0 --force", calls)
+
+    def test_asks_for_a_restart_only_if_the_driver_was_loaded(self):
+        text = "Restart the PC to use the updated driver.\n"
+        self.assertNotIn(text, self.install().stdout)
+        self.assertTrue(self.loaded.exists())
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(done.stdout.endswith(text), done.stdout)
 
     def test_success_when_already_registered_does_not_add(self):
         done = self.install(STATUS="gxfp/0.1.0: installed")

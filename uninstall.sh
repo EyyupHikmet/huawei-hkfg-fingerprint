@@ -12,6 +12,9 @@ rm -f /usr/share/polkit-1/actions/io.github.EyyupHikmet.HkfgFingerprint.policy
 systemctl daemon-reload
 modprobe -r gxfp || true
 dkms remove -m gxfp -v 0.1.0 --all || true
+# After a failed rebuild, DKMS forgets the module it installed and leaves it.
+rm -f /lib/modules/*/updates/dkms/gxfp.ko*
+rm -rf /var/lib/dkms/gxfp
 rm -rf /usr/src/gxfp-0.1.0 /usr/src/gxfp-0.1.0.old /usr/src/gxfp-0.1.0.discard
 depmod -a
 echo "Removed. The sensor key is still in /var/lib/fprintd/gxfp."

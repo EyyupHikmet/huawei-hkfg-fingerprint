@@ -7,6 +7,8 @@ DRIVER=${1:?driver build folder missing}
 SRC=/usr/src/gxfp-0.1.0
 LIB=/usr/local/lib/gxfp-fprint
 APP=/usr/local/lib/hkfg-fingerprint
+loaded=
+[ ! -e /sys/module/gxfp ] || loaded=1
 
 # Kernel driver, rebuilt by DKMS for new kernels. The installed one is only
 # replaced after the new one builds.
@@ -85,3 +87,5 @@ echo "Installed."
 The sensor has no key on this PC yet, so scanning won't work.
 Read "The sensor key" in README.md, then run ./provision-key.sh
 MSG
+# The old driver stays in memory: modprobe doesn't replace a loaded one.
+[ -z "$loaded" ] || echo "Restart the PC to use the updated driver."
