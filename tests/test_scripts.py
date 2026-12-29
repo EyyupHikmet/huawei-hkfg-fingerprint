@@ -57,12 +57,48 @@ class ProvisionKey(unittest.TestCase):
         self.assertIn("already has a sensor key", self.provision("echo present"))
 
 
+@NOT_ROOT
+class ProvisionKeyRootCommand(unittest.TestCase):
+    """Runs the command handed to sudo, on a copy that only knows temporary paths."""
+
+    def provision(self, key_exists):
+        with tempfile.TemporaryDirectory() as d:
+            text = (REPO / "provision-key.sh").read_text()
+            text = re.sub(r"(?m)^TOOL=.*$", f"TOOL={d}/missing-tool", text)
+            text = re.sub(r"(?m)^DEST=.*$", f"DEST={d}/key", text)
+            text = text.replace("/var/lib", f"{d}/var/lib")
+            self.assertNotRegex(text, rf"(?<!{d})/var/lib|/usr/local")
+            write(Path(d, "provision-key.sh"), text)
+            stub(Path(d, "bin"), "sudo", '[ "$1" = sh ] || exit 99\nexec "$@"')
+            if key_exists:
+                write(Path(d, "key"), "key")
+            env = {"HOME": d, "PATH": f"{d}/bin:/usr/bin:/bin"}
+            done = run(["sh", "provision-key.sh"], env=env, cwd=d)
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn("REPLACE", done.stdout + done.stderr)
+        return done.stderr
+
+    def test_present(self):
+        self.assertIn("already has a sensor key", self.provision(True))
+
+    def test_absent_gets_past_the_check(self):
+        self.assertEqual(self.provision(False), "Run ./setup.sh first.\n")
+
+
+class Uninstall(unittest.TestCase):
+    def test_removes_every_source_folder(self):
+        text = (REPO / "uninstall.sh").read_text()
+        for suffix in ("", ".old", ".discard"):
+            self.assertRegex(text, rf"rm -rf .*/usr/src/gxfp-0\.1\.0{re.escape(suffix)}(\s|$)")
+
+
 class Launcher(unittest.TestCase):
     def test_ignores_modules_in_the_current_folder(self):
         with tempfile.TemporaryDirectory() as d:
             text = (REPO / "data/hkfg-fingerprint").read_text()
-            write(Path(d, "launcher"),
-                  text.replace("/usr/local/lib/hkfg-fingerprint", str(REPO)))
+            text = text.replace("/usr/local/lib/hkfg-fingerprint", str(REPO))
+            self.assertNotIn("/usr/local", text)
+            write(Path(d, "launcher"), text)
             write(Path(d, "argparse.py"), "raise SystemExit('planted module ran')\n")
             done = run(["sh", "launcher", "--version"], cwd=d)
         self.assertEqual((done.returncode, done.stdout), (0, "0.1.0\n"), done.stderr)
@@ -70,7 +106,9 @@ class Launcher(unittest.TestCase):
 
 @NOT_ROOT
 class InstallRoot(unittest.TestCase):
-    FAILED = "The driver didn't build. The one already installed was kept."
+    FAILED = "The driver didn't build."
+    KEPT = "The one already installed was kept."
+    NOT_INSTALLED = "The driver was built but couldn't be installed. Run ./setup.sh again."
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -79,6 +117,7 @@ class InstallRoot(unittest.TestCase):
         self.root = self.dir / "root"
         self.src = self.root / "usr/src/gxfp-0.1.0"
         self.old = self.root / "usr/src/gxfp-0.1.0.old"
+        self.discard = self.root / "usr/src/gxfp-0.1.0.discard"
         self.log = self.dir / "dkms.log"
         (self.root / "usr/share/polkit-1/actions").mkdir(parents=True)
 
@@ -98,12 +137,19 @@ class InstallRoot(unittest.TestCase):
         bin_ = self.dir / "bin"
         stub(bin_, "id", "echo 0")
         stub(bin_, "dkms", f'echo "$*" >> "{self.log}"\n'
+             '[ "$1" != "${INTERRUPT:-none}" ] || kill -INT $PPID\n'
              'case $1 in\n'
              '  status) printf %s "${STATUS:-}" ;;\n'
              '  "${FAIL:-none}") exit 7 ;;\n'
              'esac')
         for name in ("depmod", "chown", "make", "systemctl", "modprobe"):
             stub(bin_, name, "exit 0")
+        stub(bin_, "modinfo", '[ -n "${INSTALLED:-}" ]')
+        # KILL_RM stops the script partway through deleting a set-aside folder.
+        stub(bin_, "rm", 'case "${KILL_RM:-}:$2" in\n'
+             '  1:*0.1.0.*) [ ! -d "$2" ] || { /bin/rm -f "$2"/*; kill -9 $PPID; exit 1; } ;;\n'
+             'esac\n'
+             'exec /bin/rm "$@"')
 
     def assert_contained(self, text):
         """No absolute path in the copy may point outside the temporary folder."""
@@ -125,9 +171,9 @@ class InstallRoot(unittest.TestCase):
 
     def test_failed_build_keeps_the_old_source(self):
         write(self.src / "old.c", "old")
-        done = self.install(FAIL="build", STATUS="gxfp/0.1.0: installed")
+        done = self.install(FAIL="build", STATUS="gxfp/0.1.0: installed", INSTALLED="1")
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn(self.FAILED, done.stderr)
+        self.assertIn(f"{self.FAILED} {self.KEPT}\n", done.stderr)
         self.assertEqual(self.names(self.src), ["old.c"])
         self.assertFalse(self.old.exists())
         self.assertEqual(self.dkms_calls(), ["status", "build"])
@@ -140,10 +186,23 @@ class InstallRoot(unittest.TestCase):
         self.assertEqual(self.names(self.src), ["old.c"])
         self.assertFalse(self.old.exists())
 
-    def test_failed_first_build_claims_nothing(self):
-        done = self.install(FAIL="build")
+    def test_failed_first_installs_claim_nothing(self):
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                done = self.install(FAIL="build")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(self.FAILED, done.stderr)
+                self.assertNotIn(self.KEPT, done.stderr)
+
+    def test_failed_install_is_reported_as_such(self):
+        write(self.src / "old.c", "old")
+        done = self.install(FAIL="install", INSTALLED="1")
         self.assertNotEqual(done.returncode, 0)
+        self.assertIn(self.NOT_INSTALLED, done.stderr)
         self.assertNotIn(self.FAILED, done.stderr)
+        self.assertNotIn("kept", done.stderr)
+        self.assertEqual(self.names(self.src), ["old.c"])
+        self.assertFalse(self.old.exists())
 
     def test_source_left_by_an_interrupted_run_is_kept(self):
         write(self.old / "old.c", "old")
@@ -159,10 +218,42 @@ class InstallRoot(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.names(self.src), ["new.c"])
         self.assertFalse(self.old.exists())
+        self.assertFalse(self.discard.exists())
         self.assertEqual(self.dkms_calls(), ["status", "add", "build", "install"])
         calls = self.log.read_text().splitlines()
         self.assertIn("build -m gxfp -v 0.1.0 --force", calls)
         self.assertIn("install -m gxfp -v 0.1.0 --force", calls)
+
+    def test_success_when_already_registered_does_not_add(self):
+        done = self.install(STATUS="gxfp/0.1.0: installed")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.dkms_calls(), ["status", "build", "install"])
+
+    def test_success_clears_folders_left_by_earlier_runs(self):
+        write(self.old / "old.c", "old")
+        write(self.src / "half.c", "half copied")
+        write(self.discard / "stale.c", "stale")
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.names(self.src), ["new.c"])
+        self.assertFalse(self.old.exists())
+        self.assertFalse(self.discard.exists())
+
+    def test_signal_during_a_successful_install_keeps_the_new_source(self):
+        write(self.src / "old.c", "old")
+        done = self.install(INTERRUPT="install")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.names(self.src), ["new.c"])
+        self.assertFalse(self.old.exists())
+
+    def test_kill_while_deleting_leaves_nothing_to_restore(self):
+        write(self.src / "old.c", "old")
+        self.assertNotEqual(self.install(KILL_RM="1").returncode, 0)
+        self.assertFalse(self.old.exists())
+        done = self.install(FAIL="build", STATUS="gxfp/0.1.0: installed")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.names(self.src), ["new.c"])
+        self.assertFalse(self.discard.exists())
 
 
 if __name__ == "__main__":

@@ -10,16 +10,24 @@ APP=/usr/local/lib/hkfg-fingerprint
 
 # Kernel driver, rebuilt by DKMS for new kernels. The installed one is only
 # replaced after the new one builds.
+built=
 restore() {
   code=$?
   if [ -d "$SRC.old" ]; then
-    rm -rf "$SRC" && mv "$SRC.old" "$SRC" &&
-      echo "The driver didn't build. The one already installed was kept." >&2
+    rm -rf "$SRC" && mv "$SRC.old" "$SRC"
+  fi
+  if [ -n "$built" ]; then
+    echo "The driver was built but couldn't be installed. Run ./setup.sh again." >&2
+  elif modinfo -n gxfp >/dev/null 2>&1; then
+    echo "The driver didn't build. The one already installed was kept." >&2
+  else
+    echo "The driver didn't build." >&2
   fi
   exit "$code"
 }
 trap restore EXIT
 trap 'exit 130' HUP INT TERM
+rm -rf "$SRC.discard"
 # If $SRC.old is already there, a run was interrupted: it holds the good source.
 if [ -d "$SRC.old" ]; then
   rm -rf "$SRC"
@@ -33,9 +41,17 @@ make -C "$SRC" clean >/dev/null 2>&1 || true
 registered=$(dkms status -m gxfp -v 0.1.0)
 [ -n "$registered" ] || dkms add -m gxfp -v 0.1.0
 dkms build -m gxfp -v 0.1.0 --force
+built=1
+# From here the exit status alone decides: a signal must not restore old source.
+trap '' HUP INT TERM
 dkms install -m gxfp -v 0.1.0 --force
-trap - EXIT HUP INT TERM
-rm -rf "$SRC.old"
+trap - EXIT
+# Renamed first, so a partly deleted folder is never taken for the good copy.
+if [ -d "$SRC.old" ]; then
+  mv "$SRC.old" "$SRC.discard"
+  rm -rf "$SRC.discard"
+fi
+trap - HUP INT TERM
 depmod -a
 
 # Patched library, used by fprintd only. Ubuntu's libfprint is untouched.

@@ -12,6 +12,6 @@ rm -f /usr/share/polkit-1/actions/io.github.EyyupHikmet.HkfgFingerprint.policy
 systemctl daemon-reload
 modprobe -r gxfp || true
 dkms remove -m gxfp -v 0.1.0 --all || true
-rm -rf /usr/src/gxfp-0.1.0
+rm -rf /usr/src/gxfp-0.1.0 /usr/src/gxfp-0.1.0.old /usr/src/gxfp-0.1.0.discard
 depmod -a
 echo "Removed. The sensor key is still in /var/lib/fprintd/gxfp."
