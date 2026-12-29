@@ -55,10 +55,13 @@ def operate(kind, finger):
     except KeyboardInterrupt:
         op.cancel()
         GLib.timeout_add_seconds(3, loop.quit)
-        loop.run()
-        if state["result"] == "enroll-completed":
-            warn_unchecked(finger)
-        raise
+        try:
+            loop.run()
+        except KeyboardInterrupt:
+            pass
+        # A result that already arrived must not be lost: it may be an unsafe match.
+        if not state["result"]:
+            raise
     if state["error"]:
         print("Error:", state["error"], file=sys.stderr)
         return None
@@ -66,17 +69,16 @@ def operate(kind, finger):
 
 
 def delete_unsafe(finger):
+    deleted = None
     try:
         deleted = operate("delete", finger)
-    except (Exception, KeyboardInterrupt) as e:  # it must still be reported as active
-        print("Error:", str(e) or "interrupted", file=sys.stderr)
-        deleted = None
-    if deleted:
-        print("UNSAFE: a different finger matched, so this fingerprint was deleted.",
-              file=sys.stderr)
-    else:
-        print("UNSAFE: a different finger matched, and this fingerprint is still active. "
-              f"Delete it now:\n  hkfg-fingerprint delete {finger}", file=sys.stderr)
+    finally:  # also after an error or Ctrl+C, which main() turns into the exit code
+        if deleted:
+            print("UNSAFE: a different finger matched, so this fingerprint was deleted.",
+                  file=sys.stderr)
+        else:
+            print("UNSAFE: a different finger matched, and this fingerprint is still active. "
+                  f"Delete it now:\n  hkfg-fingerprint delete {finger}", file=sys.stderr)
 
 
 def safety_check(finger, just_enrolled=False):

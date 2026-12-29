@@ -13,21 +13,36 @@ ICONS = {status.OK: "emblem-ok-symbolic", status.WARN: "dialog-warning-symbolic"
          status.FAIL: "dialog-error-symbolic"}
 
 
+def start_delete(device, finger, on_end):
+    """Delete a fingerprint, keeping the app alive until the sensor is released."""
+    app = Gio.Application.get_default()
+
+    def ended(error):
+        try:
+            on_end(error)
+        finally:
+            app.release()
+    op = fprint.Operation(device, lambda *_: None, ended)
+    app.hold()
+    op.delete(finger)
+    return op
+
+
 class ScanDialog(Adw.Dialog):
     """Enrolls a finger and/or runs the safety check, one scan at a time.
 
     on_close(dialog) is called once, after the dialog is closed and the sensor
-    is released. Then unchecked is true if a new fingerprint has no check
-    outcome, and delete_error is set if a delete failed after closing.
+    is released. Then unchecked is true if no check has had an outcome since
+    enrolling began, and delete_error is set if a delete failed after closing.
     """
 
     def __init__(self, device, finger, enroll, on_close, unchecked=False):
         super().__init__(title=fprint.finger_label(finger),
                          content_width=380, content_height=380)
         self.device, self.finger, self.on_close = device, finger, on_close
-        self.op = self.kind = self.check = self.delete_error = None
-        self.closed = False
-        self.unchecked = unchecked
+        self.op = self.check = self.delete_error = None
+        self.closed = self.deleting = False
+        self.unchecked = enroll or unchecked
         self.page = Adw.StatusPage(icon_name="auth-fingerprint-symbolic")
         self.bar = Gtk.ProgressBar(margin_start=24, margin_end=24, visible=False)
         self.button = Gtk.Button(halign=Gtk.Align.CENTER, visible=False)
@@ -55,22 +70,17 @@ class ScanDialog(Adw.Dialog):
     def run(self, kind, on_status, on_end):
         def ended(error):
             self.op = None
-            if self.closed:
-                if kind == "verify" and self.check.outcome == "unsafe":
-                    return self.delete()
-                if kind == "delete":
-                    self.delete_error = error
+            if self.check and self.check.outcome == "unsafe":
+                self.delete()  # even if the dialog was closed
+                Gio.Application.get_default().release()
+            elif self.closed:
                 self.on_close(self)
-            elif error and kind == "delete":
-                self.show_step("Fingerprint still active", GLib.markup_escape_text(error),
-                               "Try again", self.delete)
             elif error:
                 self.bar.set_visible(False)
                 self.show_step("Couldn't use the sensor", GLib.markup_escape_text(error),
                                "Close", self.close)
             else:
                 on_end()
-        self.kind = kind
         self.op = fprint.Operation(
             self.device, lambda r, d: None if self.closed else on_status(r, d), ended)
         getattr(self.op, kind)(self.finger)
@@ -84,8 +94,6 @@ class ScanDialog(Adw.Dialog):
             nonlocal passed, final
             if result == "enroll-stage-passed":
                 passed += 1
-            elif result == "enroll-completed":
-                self.unchecked = True
             self.bar.set_fraction(1 if result == "enroll-completed"
                                   else min(passed / stages, 1))
             self.page.set_description(fprint.message(result))
@@ -122,6 +130,9 @@ class ScanDialog(Adw.Dialog):
                     self.check.record(final == "verify-match")
                     if self.check.outcome:
                         self.unchecked = False
+                    if self.check.outcome == "unsafe":
+                        # The delete follows the release, in run().
+                        Gio.Application.get_default().hold()
 
         def on_end():
             if final not in ("verify-match", "verify-no-match"):
@@ -137,8 +148,6 @@ class ScanDialog(Adw.Dialog):
                                "Your finger matched and the others were rejected. This is a "
                                "small sample, so keep using a strong password.",
                                "Done", self.close)
-            elif self.check.outcome == "unsafe":
-                self.delete()
             else:
                 self.show_step("Rarely recognized",
                                "Delete this fingerprint and enroll it again, keeping your "
@@ -152,21 +161,30 @@ class ScanDialog(Adw.Dialog):
         return GLib.SOURCE_REMOVE
 
     def delete(self):
-        def on_end():
-            if self.check.outcome == "unsafe":
+        def ended(error):
+            self.op = None
+            self.deleting = False
+            if self.closed:
+                self.delete_error = error
+                self.on_close(self)
+            elif error:
+                self.show_step("Fingerprint still active", GLib.markup_escape_text(error),
+                               "Try again", self.delete)
+            elif self.check.outcome == "unsafe":
                 self.show_step("Fingerprint deleted",
                                "A different finger matched, so it wasn't safe to use.",
                                "Close", self.close)
             else:
                 self.close()
         self.show_step("Deleting this fingerprint")
-        self.run("delete", lambda *_: None, on_end)
+        self.deleting = True
+        self.op = start_delete(self.device, self.finger, ended)
 
     def _closed(self, _dialog):
         self.closed = True
         if not self.op:
             self.on_close(self)
-        elif self.kind != "delete":  # a delete must finish
+        elif not self.deleting:  # a delete must finish
             self.op.cancel()
 
 
@@ -264,11 +282,13 @@ class Window(Adw.ApplicationWindow):
 
         def closed(dialog):
             self.busy = False
+            if not self.get_application():
+                return  # the window was closed too
             self.refresh()
             if dialog.delete_error:
                 self.toast(f"{fprint.finger_label(finger)} is still active. "
                            f"Couldn't delete it: {dialog.delete_error}")
-            elif dialog.unchecked:
+            elif dialog.unchecked and finger in self.enrolled:
                 self.ask_unchecked(finger)
         ScanDialog(self.device, finger, enroll, closed, unchecked).present(self)
 
@@ -284,13 +304,9 @@ class Window(Adw.ApplicationWindow):
         dialog.set_close_response("keep")
 
         def response(_d, r):
-            if r == "keep":
-                return
-            if not self.device:
-                self.toast("Sensor not available. This fingerprint is still active")
-            elif r == "delete":
+            if r == "delete":
                 self.delete(finger)
-            else:
+            elif r == "check":
                 self.scan(finger, False, unchecked=True)
         dialog.connect("response", response)
         dialog.present(self)
@@ -328,9 +344,10 @@ class Window(Adw.ApplicationWindow):
 
         def ended(error):
             self.busy = False
-            self.toast(error or "Fingerprint deleted")
-            self.refresh()
-        fprint.Operation(self.device, lambda *_: None, ended).delete(finger)
+            if self.get_application():  # the window may be closed by now
+                self.toast(error or "Fingerprint deleted")
+                self.refresh()
+        start_delete(self.device, finger, ended)
 
     def toggle_sudo(self, row, _param):
         if not self.updating:

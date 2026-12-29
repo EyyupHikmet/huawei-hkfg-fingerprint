@@ -244,6 +244,88 @@ class Dialogs(unittest.TestCase):
                 self.assertFalse(self.window.busy)
                 self.assertIsNone(self.alert())
 
+    # Closing the main window
+
+    def test_holds_the_app_while_deleting(self):
+        held = 0
+
+        class Holder:
+            def hold(self):
+                nonlocal held
+                held += 1
+
+            def release(self):
+                nonlocal held
+                held -= 1
+        with mock.patch.object(app.Gio.Application, "get_default", Holder):
+            for error in (None, "denied"):
+                for closed in (False, True):
+                    with self.subTest(error=error, closed=closed):
+                        self.start(False)
+                        self.scan(True, True, True, release=False)
+                        self.assertGreater(held, 0)  # already before the release
+                        self.dev.reply()
+                        self.dev.reply()
+                        if closed:
+                            self.close()
+                        self.dev.reply()
+                        self.dev.reply(error)
+                        self.assertGreater(held, 0)
+                        self.dev.reply()  # Release
+                        self.assertEqual(held, 0)
+                        if error and not closed:
+                            self.click("Try again")
+                            self.assertGreater(held, 0)
+                            self.dev.drain()
+                            self.assertEqual(held, 0)
+                        if not closed:
+                            self.close()
+                        self.assertFalse(self.window.busy)
+            for error in (None, "denied"):
+                with self.subTest(row=True, error=error):
+                    self.window.confirm_delete(FINGER)
+                    self.click("Delete")
+                    self.assertEqual(held, 1)
+                    self.dev.reply(error)
+                    self.dev.drain()
+                    self.assertEqual(held, 0)
+                    self.wait(lambda: self.window.get_visible_dialog() is None)
+
+    def test_app_runs_until_the_delete_is_done(self):
+        for row in (True, False):
+            with self.subTest(row=row):
+                self.run_app(row)
+
+    def run_app(self, row):
+        other = Adw.Application(application_id=application.get_application_id() + ".Run",
+                                flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.dev.calls.clear()
+
+        def answer():  # one call at a time, long after the window is gone
+            self.dev.reply()
+            return bool(self.dev.pending)
+
+        def activate(_app):
+            self.window = app.Window(other)
+            self.window.present()
+            if row:
+                self.dev.names = [FINGER]
+                self.window.delete(FINGER)
+            else:
+                self.unsafe()
+                self.window.close()
+            self.window.close()
+            self.assertEqual(other.get_windows(), [])
+            GLib.timeout_add_seconds(1, answer)
+
+        other.connect("activate", activate)
+        timeout = GLib.timeout_add_seconds(15, other.quit)
+        with mock.patch.object(app.Gio.Application, "get_default", lambda: other):
+            other.run([])
+        self.assertTrue(GLib.source_remove(timeout), "The app didn't end by itself")
+        self.assertEqual(self.dev.pending, [])
+        self.assertEqual(self.dev.calls[-3:], ["Claim", "DeleteEnrolledFinger", "Release"])
+
     # Unchecked fingerprint
 
     def unchecked(self):
@@ -294,12 +376,24 @@ class Dialogs(unittest.TestCase):
         self.wait(self.alert)
         self.assertEqual(self.alert().get_heading(), UNCHECKED)
 
-    def test_alert_without_sensor(self):
-        with mock.patch.object(fprint, "open_device", side_effect=GLib.Error("gone")):
-            self.unchecked()
-            self.click("Check now")
-        self.assertIn("still active", self.toasts[0])
-        self.assertFalse(self.window.busy)
+    def test_enrolled_list_decides(self):
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                self.start(True)
+                self.dev.reply()
+                self.dev.reply()
+                self.close()  # cancels, so a late enroll-completed is not seen
+                self.dev.signal("EnrollStatus", "enroll-completed", True)
+                self.dev.names = [FINGER] if saved else []
+                self.assertIsNone(self.alert())
+                self.dev.drain()
+                if saved:
+                    self.wait(self.alert)
+                    self.close()
+                    self.wait(lambda: self.window.get_visible_dialog() is None)
+                else:
+                    self.assertFalse(self.window.busy)
+                    self.assertIsNone(self.alert())
 
     def test_alert_waits_for_release(self):
         self.enroll()

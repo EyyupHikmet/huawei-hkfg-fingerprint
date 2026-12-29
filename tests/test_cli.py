@@ -40,9 +40,10 @@ class Cli(unittest.TestCase):
         self.assertNotIn("still active", self.err)
 
     def test_failed_delete_says_still_active(self):
-        for failure in (None, RuntimeError("no sensor"), KeyboardInterrupt()):
+        for failure, code in ((None, 1), (RuntimeError("no sensor"), 1),
+                              (KeyboardInterrupt(), 130)):
             with self.subTest(failure=failure):
-                self.assertEqual(self.main("check", *UNSAFE, failure), 1)
+                self.assertEqual(self.main("check", *UNSAFE, failure), code)
                 self.assertIn("still active", self.err)
                 self.assertIn(DELETE, self.err)
                 self.assertNotIn("was deleted", self.err)
@@ -72,28 +73,51 @@ class Cli(unittest.TestCase):
                 self.assertEqual(self.main(command, *results), code)
                 self.assertNotIn(CHECK, self.err)
 
-    def test_interrupt_while_releasing_after_enroll_warns(self):
+    def operate(self, script, runs):
+        """Run the real operate. script maps a kind to its final result, runs is
+        what each main loop run does."""
         class Operation:
             def __init__(self, _device, on_status, _on_end):
                 self.on_status = on_status
 
-            def enroll(self, _finger):
-                self.on_status("enroll-completed", True)
+            def __getattr__(self, kind):
+                def start(*_args):
+                    kinds.append(kind)
+                    if script.get(kind):
+                        self.on_status(script[kind].pop(0), True)
+                return start
 
-            def cancel(self):
-                pass
-
+        kinds = []
         loop = mock.Mock()
-        loop.run.side_effect = [KeyboardInterrupt, None]
-        err = io.StringIO()
+        loop.run.side_effect = runs
+        self.err = io.StringIO()
         with mock.patch.object(fprint, "open_device"), \
                 mock.patch.object(fprint, "Operation", Operation), \
                 mock.patch.object(fprint.GLib, "MainLoop", return_value=loop), \
                 mock.patch.object(fprint.GLib, "timeout_add_seconds"), \
-                redirect_stdout(io.StringIO()), redirect_stderr(err):
-            self.assertEqual(cli.main(["enroll", "left-thumb"]), 130)
-        self.assertIn(CHECK, err.getvalue())
-        self.assertIn(DELETE, err.getvalue())
+                redirect_stdout(io.StringIO()), redirect_stderr(self.err):
+            code = cli.main(["check", "left-thumb"])
+        self.err = self.err.getvalue()
+        return code, kinds
+
+    def test_interrupt_after_unsafe_match_still_deletes(self):
+        stop = KeyboardInterrupt
+        for runs in ([stop, None], [stop, stop]):  # once, and again while releasing
+            with self.subTest(runs=runs):
+                code, kinds = self.operate({"verify": UNSAFE[:]}, [None] * 3 + runs + [None])
+                self.assertEqual(kinds, ["verify"] * 4 + ["cancel", "delete"])
+                self.assertEqual(code, 1)
+                self.assertIn(DELETED, self.err)
+
+    def test_interrupt_before_a_result_stops(self):
+        code, kinds = self.operate({}, [KeyboardInterrupt, None])
+        self.assertEqual((code, kinds), (130, ["verify", "cancel"]))
+
+    def test_interrupted_delete_says_still_active(self):
+        code, kinds = self.operate({"verify": UNSAFE[:]}, [None] * 4 + [KeyboardInterrupt, None])
+        self.assertEqual((code, kinds[-2:]), (130, ["delete", "cancel"]))
+        self.assertIn("still active", self.err)
+        self.assertIn(DELETE, self.err)
 
 
 if __name__ == "__main__":
