@@ -47,6 +47,16 @@ cd huawei-hkfg-fingerprint
 
 Then open **HKFG Fingerprint** from the app menu.
 
+To update later, run this in the same folder, and restart the PC if it asks:
+
+```sh
+git pull
+./setup.sh
+```
+
+Updating keeps your fingerprints and the sensor key. Don't run
+`provision-key.sh` again.
+
 ## The sensor key
 
 The sensor and the PC share a secret key. `provision-key.sh` creates one, saves
@@ -55,25 +65,40 @@ it in `~/gxfp-key-backup`, and writes it to the sensor.
 - The old key can't be read back in a restorable form, so this can't be undone
   from Linux.
 - **If you dual-boot Windows, don't run it.** Import the Windows key instead,
-  using the driver project's [PSK guide](https://github.com/Metrohan/gxfp5130-linux/blob/main/userspace/PSK.md).
+  as described [below](#using-the-windows-key).
 - On [a MateBook D16 with the same firmware](https://github.com/Metrohan/gxfp5130-linux/issues/17),
   a key made on Linux left the sensor unable to detect fingers until Windows set
   a new one. That didn't happen on the HKFG-XX tested here.
 - Keep `linux-psk.bin` private, and don't delete it.
 
+### Using the Windows key
+
+Follow "Dual-Boot with Windows" in the driver project's
+[PSK guide](https://github.com/Metrohan/gxfp5130-linux/blob/main/userspace/PSK.md)
+to get `psk_raw32.bin`. Then, in the folder with that file:
+
+```sh
+sudo install -d -m 0700 /var/lib/fprintd/gxfp
+sudo install -m 0600 psk_raw32.bin /var/lib/fprintd/gxfp/psk_raw32.bin
+sudo systemctl restart fprintd
+```
+
+This hasn't been tested on the HKFG-XX. Keep the file private.
+
 ## Use
 
 The app adds, checks and deletes fingerprints, turns them on for `sudo`, and
-repairs the driver. After adding a finger, it checks that your other fingers are
-rejected. If a different finger matches, the fingerprint is deleted
-automatically, because it isn't safe to use. If deleting fails, it tells you.
+repairs the driver. After you add a finger, it offers to check that your other
+fingers are rejected, and warns you if you close it before that check is done.
+If a different finger matches, the fingerprint is deleted automatically, because
+it isn't safe to use. If deleting fails, it tells you.
 
 The same from a terminal:
 
 ```sh
 hkfg-fingerprint status
 hkfg-fingerprint enroll right-index-finger
-hkfg-fingerprint check right-index-finger    # check that other fingers are rejected; deletes the fingerprint if one matches
+hkfg-fingerprint check right-index-finger    # deletes it if another finger matches
 hkfg-fingerprint delete right-index-finger
 hkfg-fingerprint sudo on                     # or off
 hkfg-fingerprint repair                      # after a kernel update, if needed
