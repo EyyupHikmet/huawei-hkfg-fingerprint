@@ -1,0 +1,340 @@
+"""Drives the real windows with a fake sensor. Never touches fprintd."""
+import time
+import unittest
+import warnings
+from unittest import mock
+
+try:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+except (ImportError, ValueError) as e:
+    raise unittest.SkipTest(f"GTK 4 or libadwaita is missing: {e}")
+if not Gtk.init_check() or not Gdk.Display.get_default():
+    raise unittest.SkipTest("No display")
+
+from hkfg_fingerprint import app, fprint
+from test_core import FakeDevice
+
+FINGER = "right-thumb"
+UNCHECKED = "This fingerprint hasn't been checked"
+
+
+def blocked(*_args):
+    raise AssertionError("A test tried to reach the real system")
+
+
+def setUpModule():
+    global application
+    # PyGObject warns about its own asyncio code on every main loop iteration.
+    warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"gi\.events")
+    for target, name, new in (
+            (fprint, "_proxy", blocked),
+            (Gio.Subprocess, "new", blocked),
+            (fprint, "error_text", lambda e: e.message),
+            (app.status, "collect", lambda: []),
+            (app.status, "sudo_enabled", lambda: False),
+            # No pause between scans.
+            (app.GLib, "timeout_add", lambda _ms, f, *args: f(*args))):
+        p = mock.patch.object(target, name, new)
+        p.start()
+        unittest.addModuleCleanup(p.stop)
+    application = Adw.Application(application_id="io.github.EyyupHikmet.HkfgFingerprint.Tests",
+                                  flags=Gio.ApplicationFlags.NON_UNIQUE)
+    application.register(None)
+
+
+class Sensor(FakeDevice):
+    def __init__(self):
+        super().__init__()
+        self.names = []
+
+    def get_cached_property(self, _name):
+        return None
+
+    def call_sync(self, method, *_args):
+        assert method == "ListEnrolledFingers", method
+        return GLib.Variant("(as)", (self.names,))
+
+
+def widgets(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child:
+        yield from widgets(child)
+        child = child.get_next_sibling()
+
+
+class Dialogs(unittest.TestCase):
+    def setUp(self):
+        self.dev = Sensor()
+        p = mock.patch.object(fprint, "open_device", lambda: self.dev)
+        p.start()
+        self.addCleanup(p.stop)
+        self.window = app.Window(application)
+        self.addCleanup(self.window.destroy)
+        self.toasts = []
+        self.window.toast = self.toasts.append
+        self.window.present()
+        self.wait(self.window.get_mapped)
+
+    def wait(self, condition, seconds=5):
+        end = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), end, "Timed out")
+            if not GLib.MainContext.default().iteration(False):
+                time.sleep(0.002)
+
+    def click(self, label):
+        root = self.window.get_visible_dialog() or self.window
+        button = next(w for w in widgets(root)
+                      if isinstance(w, Gtk.Button) and w.get_label() == label)
+        self.assertTrue(button.get_visible())
+        button.emit("clicked")
+
+    def start(self, enroll):
+        if enroll:
+            self.window.scan(FINGER, True)
+        else:
+            self.dev.names = [FINGER]
+            self.window.refresh()
+            self.click("Check")
+        self.dialog = self.window.get_visible_dialog()
+        self.assertIsInstance(self.dialog, app.ScanDialog)
+
+    def enroll(self):
+        self.start(True)
+        self.dev.reply()
+        self.dev.reply()
+        self.dev.names = [FINGER]
+        self.dev.signal("EnrollStatus", "enroll-completed", True)
+
+    def scan(self, *results, release=True):
+        for i, matched in enumerate(results):
+            self.dev.reply()
+            self.dev.reply()
+            self.dev.signal("VerifyStatus", "verify-match" if matched else "verify-no-match",
+                            True)
+            if release or i < len(results) - 1:
+                self.dev.reply()
+                self.dev.reply()
+
+    def unsafe(self, enroll=False):
+        if enroll:
+            self.enroll()
+            self.dev.drain()
+            self.click("Start safety check")
+        else:
+            self.start(False)
+        self.scan(True, True, True)
+
+    def close(self):
+        dialog = self.window.get_visible_dialog()
+        dialog.close()
+        self.wait(lambda: self.window.get_visible_dialog() is not dialog)
+
+    def shows(self, title, text=None, button=None):
+        page = self.dialog.page
+        self.assertEqual(page.get_title(), title)
+        if text is not None:
+            self.assertEqual(page.get_description(), text)
+        self.assertEqual(self.dialog.button.get_visible(), button is not None)
+        if button:
+            self.assertEqual(self.dialog.button.get_label(), button)
+
+    def alert(self):
+        dialog = self.window.get_visible_dialog()
+        return dialog if isinstance(dialog, Adw.AlertDialog) else None
+
+    def deletes(self):
+        return self.dev.calls.count("DeleteEnrolledFinger")
+
+    # Unsafe outcome
+
+    def test_unsafe_is_deleted_without_a_click(self):
+        self.unsafe()
+        self.shows("Deleting this fingerprint")
+        self.dev.reply()
+        self.assertEqual(self.deletes(), 1)
+        self.dev.names = []
+        self.dev.drain()
+        self.shows("Fingerprint deleted",
+                   "A different finger matched, so it wasn't safe to use.", "Close")
+        self.click("Close")
+        self.wait(lambda: not self.window.busy)
+        self.assertIsNone(self.window.get_visible_dialog())
+        self.assertEqual(self.window.enrolled, [])
+
+    def test_failed_delete_can_be_retried(self):
+        self.unsafe()
+        self.dev.reply()
+        self.dev.reply("denied <1>")
+        self.dev.drain()
+        self.shows("Fingerprint still active", "denied &lt;1&gt;", "Try again")
+        self.click("Try again")
+        self.shows("Deleting this fingerprint")
+        self.dev.drain()
+        self.shows("Fingerprint deleted", button="Close")
+        self.assertEqual(self.deletes(), 2)
+
+    def test_unreliable_waits_for_a_click(self):
+        self.start(False)
+        self.scan(False, False, False, False)
+        self.shows("Rarely recognized", button="Delete fingerprint")
+        self.assertEqual(self.dev.pending, [])
+        self.click("Delete fingerprint")
+        self.dev.drain()
+        self.assertEqual(self.deletes(), 1)
+        self.wait(lambda: not self.window.busy)
+
+    # Closing
+
+    def test_closing_never_cancels_a_delete(self):
+        for replies in range(3):  # Claim, delete or Release still pending
+            with self.subTest(replies=replies):
+                self.unsafe()
+                before = self.deletes()
+                for _ in range(replies):
+                    self.dev.reply()
+                self.close()
+                self.assertTrue(self.window.busy)
+                self.dev.drain()
+                self.assertEqual(self.deletes(), before + 1)
+                self.assertEqual(self.dev.calls[-3:],
+                                 ["Claim", "DeleteEnrolledFinger", "Release"])
+                self.assertFalse(self.window.busy)
+                self.assertEqual(self.toasts, [])
+                self.assertIsNone(self.alert())
+
+    def test_unsafe_match_is_deleted_if_closed_before_release(self):
+        self.start(False)
+        self.scan(True, True, True, release=False)
+        self.close()
+        self.dev.drain()
+        self.assertEqual(self.deletes(), 1)
+        self.assertFalse(self.window.busy)
+
+    def test_failure_after_closing_is_reported(self):
+        for replies in range(2):  # Claim fails, delete fails
+            with self.subTest(replies=replies):
+                self.toasts.clear()
+                self.unsafe(enroll=True)
+                for _ in range(replies):
+                    self.dev.reply()
+                self.close()
+                self.dev.reply("denied")
+                self.dev.drain()
+                self.assertEqual(len(self.toasts), 1)
+                self.assertIn("still active", self.toasts[0])
+                self.assertIsNone(self.alert())
+
+    def test_closing_cancels_enroll_and_verify(self):
+        for enroll in (True, False):
+            with self.subTest(enroll=enroll):
+                self.dev.calls.clear()
+                self.start(enroll)
+                self.dev.reply()
+                self.dev.reply()
+                self.close()
+                self.dev.drain()
+                kind = "Enroll" if enroll else "Verify"
+                self.assertEqual(self.dev.calls,
+                                 ["Claim", kind + "Start", kind + "Stop", "Release"])
+                self.assertFalse(self.window.busy)
+                self.assertIsNone(self.alert())
+
+    # Unchecked fingerprint
+
+    def unchecked(self):
+        self.enroll()
+        self.dev.drain()
+        self.close()
+        self.wait(self.alert)
+        return self.alert()
+
+    def test_unchecked_alert(self):
+        alert = self.unchecked()
+        self.assertEqual((alert.get_heading(), alert.get_body()),
+                         (UNCHECKED, "The login screen may already accept it."))
+        for response, label in (("keep", "Keep"), ("delete", "Delete"), ("check", "Check now")):
+            self.assertEqual(alert.get_response_label(response), label)
+        self.assertEqual(alert.get_response_appearance("delete"),
+                         Adw.ResponseAppearance.DESTRUCTIVE)
+        self.assertEqual(alert.get_response_appearance("check"),
+                         Adw.ResponseAppearance.SUGGESTED)
+        self.assertEqual(alert.get_default_response(), "check")
+        self.assertEqual(alert.get_close_response(), "keep")
+
+    def test_dismissing_or_keep_keeps(self):
+        for dismiss in (True, False):
+            with self.subTest(dismiss=dismiss):
+                self.unchecked()
+                calls = len(self.dev.calls)
+                self.close() if dismiss else self.click("Keep")
+                self.wait(lambda: self.window.get_visible_dialog() is None)
+                self.assertEqual(len(self.dev.calls), calls)
+                self.assertFalse(self.window.busy)
+
+    def test_alert_delete(self):
+        self.unchecked()
+        self.click("Delete")
+        self.dev.drain()
+        self.assertEqual(self.dev.calls[-3:], ["Claim", "DeleteEnrolledFinger", "Release"])
+        self.assertEqual(self.toasts, ["Fingerprint deleted"])
+
+    def test_alert_check_now_asks_again_if_closed(self):
+        self.unchecked()
+        self.click("Check now")
+        self.wait(lambda: isinstance(self.window.get_visible_dialog(), app.ScanDialog))
+        self.dev.reply()
+        self.assertEqual(self.dev.calls[-2:], ["Claim", "VerifyStart"])
+        self.close()
+        self.dev.drain()
+        self.wait(self.alert)
+        self.assertEqual(self.alert().get_heading(), UNCHECKED)
+
+    def test_alert_without_sensor(self):
+        with mock.patch.object(fprint, "open_device", side_effect=GLib.Error("gone")):
+            self.unchecked()
+            self.click("Check now")
+        self.assertIn("still active", self.toasts[0])
+        self.assertFalse(self.window.busy)
+
+    def test_alert_waits_for_release(self):
+        self.enroll()
+        self.close()
+        for _ in range(2):  # EnrollStop, Release
+            self.assertIsNone(self.alert())
+            self.dev.reply()
+        self.wait(self.alert)
+
+    def test_alert_when_check_is_closed_or_stops(self):
+        for error in (None, "denied"):
+            with self.subTest(error=error):
+                self.enroll()
+                self.dev.drain()
+                self.click("Start safety check")
+                self.scan(True)
+                self.dev.reply(error)
+                if error:
+                    self.shows("Couldn't use the sensor", button="Close")
+                self.close()
+                self.dev.drain()
+                self.wait(self.alert)
+                self.close()
+                self.wait(lambda: self.window.get_visible_dialog() is None)
+
+    def test_no_alert_after_an_outcome(self):
+        self.enroll()
+        self.dev.drain()
+        self.click("Start safety check")
+        self.scan(True, True, False, False, False, False)
+        self.shows("Check passed", button="Done")
+        self.close()
+        self.assertFalse(self.window.busy)
+        self.assertIsNone(self.alert())
+
+
+if __name__ == "__main__":
+    unittest.main()

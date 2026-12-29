@@ -1,0 +1,100 @@
+import io
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+from hkfg_fingerprint import cli, fprint
+
+MATCH, REJECT = "verify-match", "verify-no-match"
+UNSAFE = [MATCH, MATCH, REJECT, MATCH]
+CHECK = "hkfg-fingerprint check left-thumb"
+DELETE = "hkfg-fingerprint delete left-thumb"
+DELETED = "UNSAFE: a different finger matched, so this fingerprint was deleted."
+
+
+def no_bus(*_args):
+    raise AssertionError("A test tried to reach the system bus")
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(fprint, "_proxy", no_bus)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def main(self, command, *results):
+        """Run a command. Each result answers one call to operate."""
+        self.out, self.err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "operate", side_effect=results) as operate, \
+                redirect_stdout(self.out), redirect_stderr(self.err):
+            code = cli.main([command, "left-thumb"])
+        self.assertEqual({c.args[1] for c in operate.call_args_list}, {"left-thumb"})
+        self.kinds = [c.args[0] for c in operate.call_args_list]
+        self.err = self.err.getvalue()
+        return code
+
+    def test_unsafe_is_deleted(self):
+        self.assertEqual(self.main("check", *UNSAFE, "ok"), 1)
+        self.assertEqual(self.kinds, ["verify"] * 4 + ["delete"])
+        self.assertIn(DELETED, self.err)
+        self.assertNotIn("still active", self.err)
+
+    def test_failed_delete_says_still_active(self):
+        for failure in (None, RuntimeError("no sensor"), KeyboardInterrupt()):
+            with self.subTest(failure=failure):
+                self.assertEqual(self.main("check", *UNSAFE, failure), 1)
+                self.assertIn("still active", self.err)
+                self.assertIn(DELETE, self.err)
+                self.assertNotIn("was deleted", self.err)
+                self.assertNotIn("Error: \n", self.err)
+
+    def test_unreliable_is_kept(self):
+        self.assertEqual(self.main("check", *[REJECT] * 4), 1)
+        self.assertNotIn("delete", self.kinds)
+
+    def test_enroll_warns_when_check_has_no_outcome(self):
+        for end, code in ((None, 1), ("verify-disconnected", 1),
+                          (RuntimeError("no sensor"), 1), (KeyboardInterrupt(), 130)):
+            with self.subTest(end=end):
+                self.assertEqual(self.main("enroll", "enroll-completed", MATCH, end), code)
+                self.assertIn("active", self.err)
+                self.assertIn(CHECK, self.err)
+                self.assertIn(DELETE, self.err)
+
+    def test_no_unchecked_warning_otherwise(self):
+        passed = [MATCH] * 2 + [REJECT] * 4
+        for command, results, code in (
+                ("enroll", ["enroll-completed", *passed], 0),
+                ("enroll", ["enroll-completed", *UNSAFE, "ok"], 1),
+                ("enroll", ["enroll-failed"], 1),
+                ("check", [None], 1)):
+            with self.subTest(command=command, results=results):
+                self.assertEqual(self.main(command, *results), code)
+                self.assertNotIn(CHECK, self.err)
+
+    def test_interrupt_while_releasing_after_enroll_warns(self):
+        class Operation:
+            def __init__(self, _device, on_status, _on_end):
+                self.on_status = on_status
+
+            def enroll(self, _finger):
+                self.on_status("enroll-completed", True)
+
+            def cancel(self):
+                pass
+
+        loop = mock.Mock()
+        loop.run.side_effect = [KeyboardInterrupt, None]
+        err = io.StringIO()
+        with mock.patch.object(fprint, "open_device"), \
+                mock.patch.object(fprint, "Operation", Operation), \
+                mock.patch.object(fprint.GLib, "MainLoop", return_value=loop), \
+                mock.patch.object(fprint.GLib, "timeout_add_seconds"), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            self.assertEqual(cli.main(["enroll", "left-thumb"]), 130)
+        self.assertIn(CHECK, err.getvalue())
+        self.assertIn(DELETE, err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

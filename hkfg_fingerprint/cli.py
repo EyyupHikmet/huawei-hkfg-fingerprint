@@ -26,6 +26,12 @@ def show_status():
     return 0 if good else 1
 
 
+def warn_unchecked(finger):
+    print("Warning: this fingerprint is active but unchecked. The login screen may accept it.\n"
+          f"Check it:   hkfg-fingerprint check {finger}\n"
+          f"Delete it:  hkfg-fingerprint delete {finger}", file=sys.stderr)
+
+
 def operate(kind, finger):
     """Run one operation. Returns the final result, or None on failure."""
     from gi.repository import GLib
@@ -50,6 +56,8 @@ def operate(kind, finger):
         op.cancel()
         GLib.timeout_add_seconds(3, loop.quit)
         loop.run()
+        if state["result"] == "enroll-completed":
+            warn_unchecked(finger)
         raise
     if state["error"]:
         print("Error:", state["error"], file=sys.stderr)
@@ -57,21 +65,38 @@ def operate(kind, finger):
     return state["result"] or "ok"
 
 
-def safety_check(finger):
+def delete_unsafe(finger):
+    try:
+        deleted = operate("delete", finger)
+    except (Exception, KeyboardInterrupt) as e:  # it must still be reported as active
+        print("Error:", str(e) or "interrupted", file=sys.stderr)
+        deleted = None
+    if deleted:
+        print("UNSAFE: a different finger matched, so this fingerprint was deleted.",
+              file=sys.stderr)
+    else:
+        print("UNSAFE: a different finger matched, and this fingerprint is still active. "
+              f"Delete it now:\n  hkfg-fingerprint delete {finger}", file=sys.stderr)
+
+
+def safety_check(finger, just_enrolled=False):
     from .safety import SafetyCheck
     check = SafetyCheck()
-    while not check.outcome:
-        print(check.instruction())
-        result = operate("verify", finger)
-        if result not in ("verify-match", "verify-no-match"):
-            return 1
-        check.record(result == "verify-match")
+    try:
+        while not check.outcome:
+            print(check.instruction())
+            result = operate("verify", finger)
+            if result not in ("verify-match", "verify-no-match"):
+                return 1
+            check.record(result == "verify-match")
+    finally:
+        if just_enrolled and not check.outcome:
+            warn_unchecked(finger)
     if check.outcome == "passed":
         print("Passed. This is a small sample, so keep using a strong password.")
         return 0
     if check.outcome == "unsafe":
-        print("UNSAFE: a different finger matched. Delete this fingerprint now:\n"
-              f"  hkfg-fingerprint delete {finger}", file=sys.stderr)
+        delete_unsafe(finger)
     else:
         print("Your own finger is rarely recognized. Delete it and enroll again.",
               file=sys.stderr)
@@ -120,7 +145,7 @@ def main(argv=None):
                 return 1
             print("\nThe login screen may accept this finger from now on. "
                   "Checking that it rejects others:")
-            return safety_check(a.finger)
+            return safety_check(a.finger, just_enrolled=True)
         if a.command == "test":
             print("Touch the sensor.")
             return 0 if operate("verify", a.finger) == "verify-match" else 1
