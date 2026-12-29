@@ -8,15 +8,34 @@ SRC=/usr/src/gxfp-0.1.0
 LIB=/usr/local/lib/gxfp-fprint
 APP=/usr/local/lib/hkfg-fingerprint
 
-# Kernel driver, rebuilt by DKMS for new kernels
-dkms remove -m gxfp -v 0.1.0 --all >/dev/null 2>&1 || true
-rm -rf "$SRC"
+# Kernel driver, rebuilt by DKMS for new kernels. The installed one is only
+# replaced after the new one builds.
+restore() {
+  code=$?
+  if [ -d "$SRC.old" ]; then
+    rm -rf "$SRC" && mv "$SRC.old" "$SRC" &&
+      echo "The driver didn't build. The one already installed was kept." >&2
+  fi
+  exit "$code"
+}
+trap restore EXIT
+trap 'exit 130' HUP INT TERM
+# If $SRC.old is already there, a run was interrupted: it holds the good source.
+if [ -d "$SRC.old" ]; then
+  rm -rf "$SRC"
+elif [ -d "$SRC" ]; then
+  mv "$SRC" "$SRC.old"
+fi
 install -d "$SRC"
 cp -r "$DRIVER/kernel/." "$SRC/"
 chown -R root:root "$SRC"
 make -C "$SRC" clean >/dev/null 2>&1 || true
-dkms add -m gxfp -v 0.1.0
-dkms install -m gxfp -v 0.1.0
+registered=$(dkms status -m gxfp -v 0.1.0)
+[ -n "$registered" ] || dkms add -m gxfp -v 0.1.0
+dkms build -m gxfp -v 0.1.0 --force
+dkms install -m gxfp -v 0.1.0 --force
+trap - EXIT HUP INT TERM
+rm -rf "$SRC.old"
 depmod -a
 
 # Patched library, used by fprintd only. Ubuntu's libfprint is untouched.
@@ -35,7 +54,6 @@ install -d "$APP/hkfg_fingerprint" "$APP/libexec"
 install -m 0644 "$HERE"/hkfg_fingerprint/*.py "$APP/hkfg_fingerprint/"
 install -m 0755 "$HERE/libexec/helper" "$APP/libexec/helper"
 install -m 0755 "$DRIVER/build/userspace/gxfp_psk_tool" "$APP/libexec/gxfp_psk_tool"
-install -m 0755 "$DRIVER/build/userspace/gxfp_capture" "$APP/libexec/gxfp_capture"
 install -d /usr/local/bin
 install -m 0755 "$HERE/data/hkfg-fingerprint" /usr/local/bin/hkfg-fingerprint
 install -d /usr/local/share/applications

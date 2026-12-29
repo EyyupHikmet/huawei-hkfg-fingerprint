@@ -16,6 +16,8 @@ case "$1" in
       echo "Kernel headers are missing. Run: sudo apt install linux-headers-$kernel" >&2
       exit 1
     }
+    # Build first: if it fails, nothing in use has been touched.
+    dkms build -m gxfp -v 0.1.0 -k "$kernel" --force
     dkms install -m gxfp -v 0.1.0 -k "$kernel" --force
     depmod -a "$kernel"
     systemctl stop fprintd

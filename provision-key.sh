@@ -7,11 +7,16 @@ DEST=/var/lib/fprintd/gxfp/psk_raw32.bin
 SAVE="$HOME/gxfp-key-backup"
 
 [ "$(id -u)" -ne 0 ] || { echo "Run without sudo. It asks when needed." >&2; exit 1; }
+# Only a clear "absent" from root may continue: a refused sudo is not "no key".
+# shellcheck disable=SC2016
+key=$(sudo sh -c 'if [ -e "$1" ]; then echo present; else echo absent; fi' sh "$DEST") || key=
+case $key in
+  absent) ;;
+  present) echo "This PC already has a sensor key. Nothing to do." >&2; exit 1 ;;
+  *) echo "Couldn't check for an existing key. Nothing was changed." >&2; exit 1 ;;
+esac
 [ -x "$TOOL" ] || { echo "Run ./setup.sh first." >&2; exit 1; }
 [ -c /dev/gxfp ] || { echo "/dev/gxfp is missing, the driver isn't loaded." >&2; exit 1; }
-if sudo test -e "$DEST"; then
-  echo "This PC already has a sensor key. Nothing to do." >&2; exit 1
-fi
 if [ -e "$SAVE/linux-psk.bin" ]; then
   echo "Found a saved key in $SAVE." >&2
   echo "If it's the one on the sensor, install it instead of writing a new one:" >&2
