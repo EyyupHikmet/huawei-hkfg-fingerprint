@@ -1,0 +1,2 @@
+#!/bin/sh
+PYTHONPATH=/usr/local/lib/hkfg-fingerprint exec /usr/bin/python3 -m hkfg_fingerprint "$@"

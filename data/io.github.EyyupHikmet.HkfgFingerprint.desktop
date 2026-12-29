@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=HKFG Fingerprint
+Comment=Manage fingerprints on the Huawei HKFG-XX
+Exec=/usr/local/bin/hkfg-fingerprint
+Icon=auth-fingerprint-symbolic
+Categories=GTK;Settings;Security;
+Keywords=fingerprint;login;sudo;

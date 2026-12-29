@@ -1,0 +1,28 @@
+#!/bin/sh
+# Root actions for hkfg-fingerprint, started through pkexec.
+# Accepts only the fixed actions below and takes no paths or options.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH DEBIAN_FRONTEND=noninteractive
+[ "$(id -u)" -eq 0 ] || { echo "Must run as root" >&2; exit 1; }
+[ "$#" -eq 1 ] || { echo "Usage: helper repair|sudo-on|sudo-off" >&2; exit 2; }
+
+case "$1" in
+  sudo-on)  pam-auth-update --enable fprintd ;;
+  sudo-off) pam-auth-update --disable fprintd ;;
+  repair)
+    kernel=$(uname -r)
+    [ -d "/lib/modules/$kernel/build" ] || {
+      echo "Kernel headers are missing. Run: sudo apt install linux-headers-$kernel" >&2
+      exit 1
+    }
+    dkms install -m gxfp -v 0.1.0 -k "$kernel" --force
+    depmod -a "$kernel"
+    systemctl stop fprintd
+    modprobe -r gxfp || true
+    modprobe gxfp
+    systemctl daemon-reload
+    systemctl start fprintd
+    ;;
+  *) echo "Unknown action" >&2; exit 2 ;;
+esac

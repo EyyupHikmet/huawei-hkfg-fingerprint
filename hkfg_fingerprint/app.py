@@ -1,0 +1,314 @@
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+from . import fprint, status  # noqa: E402
+from .cli import HELPER  # noqa: E402
+from .safety import SafetyCheck  # noqa: E402
+
+APP_ID = "io.github.EyyupHikmet.HkfgFingerprint"
+ICONS = {status.OK: "emblem-ok-symbolic", status.WARN: "dialog-warning-symbolic",
+         status.FAIL: "dialog-error-symbolic"}
+
+
+class ScanDialog(Adw.Dialog):
+    """Enrolls a finger and/or runs the safety check, one scan at a time."""
+
+    def __init__(self, device, finger, enroll, on_close):
+        super().__init__(title=fprint.finger_label(finger),
+                         content_width=380, content_height=380)
+        self.device, self.finger, self.on_close = device, finger, on_close
+        self.op = self.check = None
+        self.closed = False
+        self.page = Adw.StatusPage(icon_name="auth-fingerprint-symbolic")
+        self.bar = Gtk.ProgressBar(margin_start=24, margin_end=24, visible=False)
+        self.button = Gtk.Button(halign=Gtk.Align.CENTER, visible=False)
+        self.button.add_css_class("pill")
+        self.action = None
+        self.button.connect("clicked", lambda _b: self.action())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                      margin_bottom=24, valign=Gtk.Align.CENTER)
+        for w in (self.page, self.bar, self.button):
+            box.append(w)
+        view = Adw.ToolbarView(content=box)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_child(view)
+        self.connect("closed", self._closed)
+        self.start_enroll() if enroll else self.start_check()
+
+    def show_step(self, title, text="", button=None, action=None):
+        self.page.set_title(title)
+        self.page.set_description(text)
+        self.button.set_visible(button is not None)
+        if button:
+            self.button.set_label(button)
+            self.action = action
+
+    def run(self, kind, on_status, on_end):
+        def ended(error):
+            self.op = None
+            if self.closed:
+                self.on_close()
+            elif error:
+                self.bar.set_visible(False)
+                self.show_step("Couldn't use the sensor", GLib.markup_escape_text(error),
+                               "Close", self.close)
+            else:
+                on_end()
+        self.op = fprint.Operation(
+            self.device, lambda r, d: None if self.closed else on_status(r, d), ended)
+        getattr(self.op, kind)(self.finger)
+
+    def start_enroll(self):
+        stages, passed, final = fprint.enroll_stages(self.device), 0, None
+        self.bar.set_visible(True)
+        self.show_step("Touch the sensor", "Touch lightly, then lift. Don't press the button.")
+
+        def on_status(result, done):
+            nonlocal passed, final
+            if result == "enroll-stage-passed":
+                passed += 1
+            self.bar.set_fraction(1 if result == "enroll-completed"
+                                  else min(passed / stages, 1))
+            self.page.set_description(fprint.message(result))
+            if done:
+                final = result
+
+        def on_end():
+            self.bar.set_visible(False)
+            if final == "enroll-completed":
+                self.show_step(
+                    "Fingerprint saved",
+                    "The login screen may accept it from now on. "
+                    "Check that it rejects your other fingers.",
+                    "Start safety check", self.start_check)
+            else:
+                self.show_step("Not enrolled", fprint.message(final or "enroll-failed"),
+                               "Close", self.close)
+        self.run("enroll", on_status, on_end)
+
+    def start_check(self):
+        self.check = SafetyCheck()
+        self.next_scan("")
+
+    def next_scan(self, last):
+        self.show_step(self.check.instruction(), last)
+        final = None
+
+        def on_status(result, done):
+            nonlocal final
+            self.page.set_description(fprint.message(result))
+            if done:
+                final = result
+
+        def on_end():
+            if final not in ("verify-match", "verify-no-match"):
+                self.show_step("Check stopped", fprint.message(final or "verify-disconnected"),
+                               "Close", self.close)
+                return
+            self.check.record(final == "verify-match")
+            if not self.check.outcome:
+                # Give the finger time to lift before the next scan.
+                self.show_step("Lift your finger", fprint.message(final))
+                GLib.timeout_add(1200, self.resume, fprint.message(final))
+            elif self.check.outcome == "passed":
+                self.show_step("Check passed",
+                               "Your finger matched and the others were rejected. This is a "
+                               "small sample, so keep using a strong password.",
+                               "Done", self.close)
+            elif self.check.outcome == "unsafe":
+                self.show_step("A different finger matched",
+                               "This fingerprint isn't safe to use.",
+                               "Delete fingerprint", self.delete)
+            else:
+                self.show_step("Rarely recognized",
+                               "Delete this fingerprint and enroll it again, keeping your "
+                               "finger flat and centered.",
+                               "Delete fingerprint", self.delete)
+        self.run("verify", on_status, on_end)
+
+    def resume(self, last):
+        if not self.closed:
+            self.next_scan("Last scan: " + last.lower())
+        return GLib.SOURCE_REMOVE
+
+    def delete(self):
+        self.button.set_visible(False)
+        self.run("delete", lambda *_: None, self.close)
+
+    def _closed(self, _dialog):
+        self.closed = True
+        if self.op:
+            self.op.cancel()
+        else:
+            self.on_close()
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="HKFG Fingerprint",
+                         default_width=520, default_height=760)
+        self.device = None
+        self.busy = self.updating = False
+        self.rows = []
+
+        self.fingers = Adw.PreferencesGroup(title="Fingerprints")
+        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add a fingerprint",
+                         valign=Gtk.Align.CENTER)
+        add.add_css_class("flat")
+        add.connect("clicked", lambda _b: self.choose_finger())
+        self.fingers.set_header_suffix(add)
+        self.add_button = add
+
+        use = Adw.PreferencesGroup(
+            title="Use fingerprints for",
+            description="Your password always keeps working.")
+        login = Adw.ActionRow(
+            title="Login and lock screen",
+            subtitle="Controlled by Ubuntu: normally on once a finger is enrolled")
+        use.add(login)
+        self.sudo = Adw.SwitchRow(title="sudo and password prompts",
+                                  subtitle="One try, then it asks for your password")
+        self.sudo.connect("notify::active", self.toggle_sudo)
+        use.add(self.sudo)
+
+        self.health = Adw.PreferencesGroup(title="Driver")
+        repair = Gtk.Button(label="Repair", valign=Gtk.Align.CENTER,
+                            tooltip_text="Rebuild and reload the driver")
+        repair.connect("clicked", lambda _b: self.helper("repair", "Driver repaired"))
+        self.health.set_header_suffix(repair)
+
+        page = Adw.PreferencesPage()
+        for group in (self.fingers, use, self.health):
+            page.add(group)
+        self.toasts = Adw.ToastOverlay(child=page)
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+        self.refresh()
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text)))
+
+    def add_row(self, group, title, subtitle="", icon=None):
+        row = Adw.ActionRow(title=title, subtitle=GLib.markup_escape_text(subtitle))
+        if icon:
+            row.add_prefix(Gtk.Image(icon_name=icon))
+        group.add(row)
+        self.rows.append((group, row))
+        return row
+
+    def refresh(self):
+        for group, row in self.rows:
+            group.remove(row)
+        self.rows = []
+        try:
+            self.device = fprint.open_device()
+            names = fprint.enrolled(self.device)
+        except GLib.Error as e:
+            self.device, names = None, []
+            self.add_row(self.fingers, "Sensor not available", fprint.error_text(e),
+                         "dialog-error-symbolic")
+        self.enrolled = names
+        self.add_button.set_sensitive(self.device is not None)
+        if self.device and not names:
+            self.add_row(self.fingers, "No fingerprints yet", "Use + to add one")
+        for name in names:
+            row = self.add_row(self.fingers, fprint.finger_label(name),
+                               icon="auth-fingerprint-symbolic")
+            test = Gtk.Button(label="Check", valign=Gtk.Align.CENTER,
+                              tooltip_text="Check that other fingers are rejected")
+            test.connect("clicked", lambda _b, n=name: self.scan(n, False))
+            trash = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                               tooltip_text="Delete")
+            trash.add_css_class("flat")
+            trash.connect("clicked", lambda _b, n=name: self.confirm_delete(n))
+            row.add_suffix(test)
+            row.add_suffix(trash)
+        for c in status.collect():
+            self.add_row(self.health, c.name, c.detail, ICONS[c.state])
+        self.updating = True
+        self.sudo.set_active(status.sudo_enabled())
+        self.updating = False
+
+    def scan(self, finger, enroll):
+        if self.busy:
+            return
+        self.busy = True
+
+        def closed():
+            self.busy = False
+            self.refresh()
+        ScanDialog(self.device, finger, enroll, closed).present(self)
+
+    def choose_finger(self):
+        free = [f for f in fprint.FINGERS if f not in self.enrolled]
+        if not free:
+            return self.toast("All ten fingers are enrolled")
+        drop = Gtk.DropDown.new_from_strings([fprint.finger_label(f) for f in free])
+        if "right-index-finger" in free:
+            drop.set_selected(free.index("right-index-finger"))
+        dialog = Adw.AlertDialog(heading="Which finger?", extra_child=drop)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("next", "Continue")
+        dialog.set_response_appearance("next", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("next")
+        dialog.connect("response", lambda _d, r: r == "next" and
+                       self.scan(free[drop.get_selected()], True))
+        dialog.present(self)
+
+    def confirm_delete(self, finger):
+        dialog = Adw.AlertDialog(heading="Delete this fingerprint?",
+                                 body=fprint.finger_label(finger))
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("delete", "Delete")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def response(_d, r):
+            if r != "delete" or self.busy:
+                return
+            self.busy = True
+
+            def ended(error):
+                self.busy = False
+                self.toast(error or "Fingerprint deleted")
+                self.refresh()
+            fprint.Operation(self.device, lambda *_: None, ended).delete(finger)
+        dialog.connect("response", response)
+        dialog.present(self)
+
+    def toggle_sudo(self, row, _param):
+        if not self.updating:
+            on = row.get_active()
+            self.helper("sudo-on" if on else "sudo-off",
+                        "Turned on" if on else "Turned off")
+
+    def helper(self, action, success):
+        if self.busy:
+            return self.refresh()
+        self.busy = True
+
+        def done(process, result):
+            self.busy = False
+            try:
+                ok = process.wait_check_finish(result)
+            except GLib.Error:
+                ok = False
+            self.toast(success if ok else
+                       f"Not changed. Run 'hkfg-fingerprint {action.replace('-', ' ')}' for details")
+            self.refresh()
+        try:
+            process = Gio.Subprocess.new(["pkexec", HELPER, action], Gio.SubprocessFlags.NONE)
+        except GLib.Error as e:
+            self.busy = False
+            self.toast(e.message)
+            return
+        process.wait_check_async(None, done)
+
+
+def run():
+    app = Adw.Application(application_id=APP_ID)
+    app.connect("activate", lambda a: (a.get_active_window() or Window(a)).present())
+    return app.run([])

@@ -1,0 +1,12 @@
+diff --git a/libfprint/libfprint/drivers/gxfp.c b/libfprint/libfprint/drivers/gxfp.c
+index e7cd0f8..6827642 100644
+--- a/libfprint/libfprint/drivers/gxfp.c
++++ b/libfprint/libfprint/drivers/gxfp.c
+@@ -352,6 +352,7 @@ fpi_device_gxfp_class_init (FpiDeviceGxfpClass *klass)
+   dev_class->id_table = driver_ids;
+   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
+   dev_class->nr_enroll_stages = DEFAULT_ENROLL_SAMPLES;
++  dev_class->temp_hot_seconds = -1;
+ 
+   img_class->img_width = 176;
+   img_class->img_height = 54;
