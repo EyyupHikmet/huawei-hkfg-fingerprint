@@ -2,7 +2,7 @@
 # Root half of setup.sh. Installs the built driver and the app.
 set -eu
 [ "$(id -u)" -eq 0 ] || { echo "Run through setup.sh" >&2; exit 1; }
-HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 DRIVER=${1:?driver build folder missing}
 SRC=/usr/src/gxfp-0.1.0
 LIB=/usr/local/lib/gxfp-fprint

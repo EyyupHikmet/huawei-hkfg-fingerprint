@@ -1,3 +1,15 @@
+Subject: [PATCH] gxfp: disable libfprint's software thermal cutoff
+
+The driver doesn't set temp_hot_seconds, so libfprint applies its default
+time-based thermal model. A lock screen that keeps a verify running while it
+waits for a finger trips it after about 10 minutes, and every verify then fails
+with "Device disabled to prevent overheating" until fprintd restarts. The
+sensor isn't actually hot. Other press sensor drivers in libfprint, such as
+goodixmoc and synaptics, disable the model the same way.
+
+Reported and proposed by thabopal in https://github.com/Metrohan/gxfp5130-linux/issues/21
+License: LGPL-2.1-or-later
+
 diff --git a/libfprint/libfprint/drivers/gxfp.c b/libfprint/libfprint/drivers/gxfp.c
 index e7cd0f8..6827642 100644
 --- a/libfprint/libfprint/drivers/gxfp.c

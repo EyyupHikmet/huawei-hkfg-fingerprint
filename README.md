@@ -1,5 +1,7 @@
 # Huawei HKFG-XX fingerprint reader on Ubuntu
 
+[![Tests](https://github.com/EyyupHikmet/huawei-hkfg-fingerprint/actions/workflows/test.yml/badge.svg)](https://github.com/EyyupHikmet/huawei-hkfg-fingerprint/actions/workflows/test.yml)
+
 Gets the fingerprint reader of the **Huawei HKFG-XX** working on Ubuntu, with a
 small app to manage it. Out of the box, Ubuntu says "No devices available"
 because it has no driver for this laptop's Goodix GXFP5130 sensor.
@@ -63,7 +65,8 @@ it in `~/gxfp-key-backup`, and writes it to the sensor.
 
 The app adds, checks and deletes fingerprints, turns them on for `sudo`, and
 repairs the driver. After adding a finger, it checks that your other fingers are
-rejected.
+rejected. If a different finger matches, the fingerprint is deleted
+automatically, because it isn't safe to use.
 
 The same from a terminal:
 
@@ -106,9 +109,13 @@ screen, as reported with the fix in
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests
-python3 -m hkfg_fingerprint status
+/usr/bin/python3 -m unittest discover -s tests    # run the tests
+/usr/bin/python3 -m hkfg_fingerprint status
 ```
+
+The tests use fakes and stubs, not your sensor or system. The app tests need
+GTK 4, libadwaita and a display, and are skipped without them. Some script tests
+are skipped when run as root.
 
 ## License
 

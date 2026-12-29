@@ -1,0 +1,29 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 xvfb
+      - name: Check shell scripts
+        run: shellcheck setup.sh provision-key.sh uninstall.sh libexec/helper libexec/install-root.sh data/hkfg-fingerprint
+      - name: Run tests, none skipped
+        run: |
+          xvfb-run -a /usr/bin/python3 - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.discover("tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          for test, reason in result.skipped:
+              print(f"Skipped in CI: {test}: {reason}", file=sys.stderr)
+          sys.exit(bool(result.skipped) or not result.wasSuccessful() or not result.testsRun)
+          PY

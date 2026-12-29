@@ -1,7 +1,7 @@
 #!/bin/sh
 # Downloads, patches and builds the driver as you, then installs with sudo.
 set -eu
-HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 URL=https://github.com/Metrohan/gxfp5130-linux.git
 COMMIT=57da948bc32245d814b9fa5152676ba36a4d57c8
 WORK="$HERE/.build/driver"
