@@ -2,6 +2,7 @@
 import time
 import unittest
 import warnings
+from contextlib import contextmanager
 from unittest import mock
 
 try:
@@ -44,6 +45,7 @@ def setUpModule():
     application = Adw.Application(application_id="io.github.EyyupHikmet.HkfgFingerprint.Tests",
                                   flags=Gio.ApplicationFlags.NON_UNIQUE)
     application.register(None)
+    Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
 
 
 class Sensor(FakeDevice):
@@ -87,7 +89,19 @@ class Dialogs(unittest.TestCase):
             if not GLib.MainContext.default().iteration(False):
                 time.sleep(0.002)
 
+    def settle(self):
+        """Let a new dialog finish opening. The one fixed pause in these tests.
+
+        libadwaita 1.5 ignores close() on a dialog that was only just presented,
+        and nothing tells when it is ready.
+        """
+        end = time.monotonic() + 0.1
+        while time.monotonic() < end:
+            if not GLib.MainContext.default().iteration(False):
+                time.sleep(0.002)
+
     def click(self, label):
+        self.settle()
         root = self.window.get_visible_dialog() or self.window
         button = next(w for w in widgets(root)
                       if isinstance(w, Gtk.Button) and w.get_label() == label)
@@ -130,7 +144,13 @@ class Dialogs(unittest.TestCase):
             self.start(False)
         self.scan(True, True, True)
 
+    def close_window(self):
+        """Closes the open dialog, or the window itself if there is none."""
+        self.settle()
+        self.window.close()
+
     def close(self):
+        self.settle()
         dialog = self.window.get_visible_dialog()
         dialog.close()
         self.wait(lambda: self.window.get_visible_dialog() is not dialog)
@@ -300,41 +320,105 @@ class Dialogs(unittest.TestCase):
                 with self.subTest(row=row, error=error):
                     self.closed_window(row, error)
 
-    def closed_window(self, row, error):
+    @contextmanager
+    def fake_app(self):
+        """A new window, with the application's calls recorded in self.events."""
         self.window.destroy()
         self.window = app.Window(application)
         self.window.toast = self.toasts.append
         self.window.present()
-        default, events = mock.Mock(), []
+        self.default, self.events = default, events = mock.Mock(), []
         for name in ("hold", "send_notification", "release"):
             getattr(default, name).side_effect = lambda *a, n=name: events.append(n)
         default.get_dbus_connection().flush_sync.side_effect = \
             lambda *_: events.append("flush")
         with mock.patch.object(app.Gio.Application, "get_default", lambda: default), \
-                mock.patch.object(app.Gio, "Notification") as notification:
+                mock.patch.object(app.Gio, "Notification") as self.notification:
+            yield
+        self.assertEqual(events.count("hold"), events.count("release"))
+        self.assertEqual(self.toasts, [])
+        self.assertFalse(self.window.busy)
+
+    def notified(self, id_, title, body):
+        self.assertEqual(self.events[-3:], ["send_notification", "flush", "release"])
+        self.notification.new.assert_called_once_with(title)
+        self.notification.new().set_body.assert_called_once_with(body)
+        self.default.send_notification.assert_called_once_with(id_, self.notification.new())
+
+    def closed_window(self, row, error):
+        with self.fake_app():
             if row:
                 self.dev.names = [FINGER]
                 self.window.delete(FINGER)
             else:
                 self.unsafe()
-                self.window.close()
-            self.window.close()
+                self.close_window()
+            self.close_window()
             self.assertIsNone(self.window.get_application())
             self.dev.reply()
             self.dev.reply(error)
             self.dev.drain()
-        self.assertEqual(events.count("hold"), events.count("release"))
-        self.assertEqual(self.toasts, [])
-        self.assertFalse(self.window.busy)
         if error:
-            self.assertEqual(events[-3:], ["send_notification", "flush", "release"])
-            notification.new.assert_called_once_with("Fingerprint still active")
-            notification.new().set_body.assert_called_once_with(
-                "Right thumb couldn't be deleted. Open HKFG Fingerprint to try again.")
-            default.send_notification.assert_called_once_with(
-                "delete-failed", notification.new())
+            self.notified("delete-failed", "Fingerprint still active",
+                          "Right thumb couldn't be deleted. Open HKFG Fingerprint to try again.")
         else:
-            self.assertNotIn("send_notification", events)
+            self.assertNotIn("send_notification", self.events)
+
+    def leave(self):
+        """Close the scan and the window, then let the sensor finish."""
+        self.close_window()
+        self.close_window()
+        self.assertIsNone(self.window.get_application())
+        self.assertGreater(self.events.count("hold"), self.events.count("release"))
+        self.dev.drain()
+
+    def notified_unchecked(self):
+        self.notified("unchecked", "Fingerprint not checked",
+                      "The login screen may already accept it. Open HKFG Fingerprint to check it.")
+
+    def test_unchecked_with_the_window_closed(self):
+        with self.subTest("completed, list unreadable"), self.fake_app(), \
+                mock.patch.object(fprint, "enrolled", return_value=[]) as enrolled:
+            self.enroll()
+            enrolled.side_effect = GLib.Error("gone")
+            self.leave()
+        self.notified_unchecked()
+        for names in ([FINGER], [], GLib.Error("gone")):
+            with self.subTest("completed signal dropped", names=names):
+                with self.fake_app(), \
+                        mock.patch.object(fprint, "enrolled", return_value=[]) as enrolled:
+                    self.start(True)
+                    self.dev.reply()
+                    self.dev.reply()
+                    enrolled.side_effect = [names]
+                    self.leave()
+                if names == [FINGER]:
+                    self.notified_unchecked()
+                else:
+                    self.assertNotIn("send_notification", self.events)
+
+    def test_check_after_enrolling_with_the_window_closed(self):
+        for scans in ([True], [True, True, False, False, False, False]):
+            with self.subTest(scans=scans):
+                with self.fake_app():
+                    self.enroll()
+                    self.dev.drain()
+                    self.click("Start safety check")
+                    self.scan(*scans, release=False)
+                    self.leave()
+                if len(scans) == 1:
+                    self.notified_unchecked()
+                else:
+                    self.assertNotIn("send_notification", self.events)
+
+    def test_enroll_that_cannot_start_releases_the_app(self):
+        for name in ("Operation", "Operation.enroll"):
+            with self.subTest(name), self.fake_app():
+                with mock.patch(f"hkfg_fingerprint.fprint.{name}",
+                                side_effect=RuntimeError("broken")), \
+                        self.assertRaises(RuntimeError):
+                    self.window.scan(FINGER, True)
+                self.assertEqual(self.events, ["hold", "release"])
 
     def test_delete_that_cannot_start(self):
         default = mock.Mock()
@@ -367,12 +451,14 @@ class Dialogs(unittest.TestCase):
         self.assertFalse(self.window.busy)
         self.assertIsNone(self.window.get_visible_dialog())
 
-    def test_app_runs_until_the_delete_is_done(self):
-        for row in (True, False):
-            with self.subTest(row=row):
-                self.run_app(row)
+    def test_app_runs_until_the_sensor_is_released(self):
+        delete = ["Claim", "DeleteEnrolledFinger", "Release"]
+        for what, calls in (("row", delete), ("unsafe", delete),
+                            ("enroll", ["EnrollStart", "EnrollStop", "Release"])):
+            with self.subTest(what):
+                self.run_app(what, calls)
 
-    def run_app(self, row):
+    def run_app(self, what, calls):
         other = Adw.Application(application_id=application.get_application_id() + ".Run",
                                 flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.dev.calls.clear()
@@ -384,23 +470,25 @@ class Dialogs(unittest.TestCase):
         def activate(_app):
             self.window = app.Window(other)
             self.window.present()
-            if row:
+            if what == "row":
                 self.dev.names = [FINGER]
                 self.window.delete(FINGER)
             else:
-                self.unsafe()
-                self.window.close()
-            self.window.close()
+                self.unsafe() if what == "unsafe" else self.enroll()
+                self.close_window()
+            self.close_window()
             self.assertEqual(other.get_windows(), [])
             GLib.timeout_add_seconds(1, answer)
 
         other.connect("activate", activate)
         timeout = GLib.timeout_add_seconds(15, other.quit)
-        with mock.patch.object(app.Gio.Application, "get_default", lambda: other):
+        with mock.patch.object(app.Gio.Application, "get_default", lambda: other), \
+                mock.patch.object(other, "send_notification") as send:
             other.run([])
+        self.assertEqual(send.call_count, what == "enroll")
         self.assertTrue(GLib.source_remove(timeout), "The app didn't end by itself")
         self.assertEqual(self.dev.pending, [])
-        self.assertEqual(self.dev.calls[-3:], ["Claim", "DeleteEnrolledFinger", "Release"])
+        self.assertEqual(self.dev.calls[-3:], calls)
 
     # Unchecked fingerprint
 

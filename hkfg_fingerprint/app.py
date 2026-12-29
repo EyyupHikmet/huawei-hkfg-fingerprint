@@ -35,19 +35,29 @@ def start_delete(device, finger, on_end):
     return op
 
 
-def notify_still_active(finger):
-    """Report a failed delete when there is no window left to show it in."""
+def notify(id_, title, body):
+    """Tell the user something when there is no window left to show it in."""
     app = Gio.Application.get_default()
-    note = Gio.Notification.new("Fingerprint still active")
-    note.set_body(f"{fprint.finger_label(finger)} couldn't be deleted. "
-                  "Open HKFG Fingerprint to try again.")
-    app.send_notification("delete-failed", note)
+    note = Gio.Notification.new(title)
+    note.set_body(body)
+    app.send_notification(id_, note)
     bus = app.get_dbus_connection()
     if bus:
         try:
             bus.flush_sync(None)  # the app may exit right after this
         except GLib.Error:
             pass
+
+
+def notify_still_active(finger):
+    notify("delete-failed", "Fingerprint still active",
+           f"{fprint.finger_label(finger)} couldn't be deleted. "
+           "Open HKFG Fingerprint to try again.")
+
+
+def notify_unchecked():
+    notify("unchecked", "Fingerprint not checked",
+           "The login screen may already accept it. Open HKFG Fingerprint to check it.")
 
 
 class ScanDialog(Adw.Dialog):
@@ -95,7 +105,20 @@ class ScanDialog(Adw.Dialog):
             self.action = action
 
     def run(self, kind, on_status, on_end):
+        # While the fingerprint is unchecked, the app must live until the sensor
+        # is released, so on_close can report it even if the window is gone.
+        held = Gio.Application.get_default() if self.unchecked else None
+        if held:
+            held.hold()
+
         def ended(error):
+            try:
+                finish(error)
+            finally:
+                if held:
+                    held.release()
+
+        def finish(error):
             self.op = None
             if self.check and self.check.outcome == "unsafe":
                 try:
@@ -110,9 +133,14 @@ class ScanDialog(Adw.Dialog):
                                "Close", self.close)
             else:
                 on_end()
-        self.op = fprint.Operation(
-            self.device, lambda r, d: None if self.closed else on_status(r, d), ended)
-        getattr(self.op, kind)(self.finger)
+        try:
+            self.op = fprint.Operation(
+                self.device, lambda r, d: None if self.closed else on_status(r, d), ended)
+            getattr(self.op, kind)(self.finger)
+        except Exception:
+            if held:
+                held.release()
+            raise
 
     def start_enroll(self):
         stages, passed, final = fprint.enroll_stages(self.device), 0, None
@@ -325,6 +353,8 @@ class Window(Adw.ApplicationWindow):
             if not self.get_application():  # the window was closed too
                 if dialog.delete_error:
                     notify_still_active(finger)
+                elif dialog.unchecked and (dialog.completed or self.is_enrolled(finger)):
+                    notify_unchecked()
                 return
             self.refresh()
             if dialog.delete_error:
@@ -342,6 +372,12 @@ class Window(Adw.ApplicationWindow):
             self.busy = False
             raise
         dialog.present(self)
+
+    def is_enrolled(self, finger):
+        try:
+            return finger in fprint.enrolled(self.device)
+        except GLib.Error:
+            return False
 
     def ask_unchecked(self, finger):
         dialog = Adw.AlertDialog(heading="This fingerprint hasn't been checked",

@@ -66,14 +66,14 @@ it in `~/gxfp-key-backup`, and writes it to the sensor.
 The app adds, checks and deletes fingerprints, turns them on for `sudo`, and
 repairs the driver. After adding a finger, it checks that your other fingers are
 rejected. If a different finger matches, the fingerprint is deleted
-automatically, because it isn't safe to use.
+automatically, because it isn't safe to use. If deleting fails, it tells you.
 
 The same from a terminal:
 
 ```sh
 hkfg-fingerprint status
 hkfg-fingerprint enroll right-index-finger
-hkfg-fingerprint check right-index-finger    # are other fingers rejected?
+hkfg-fingerprint check right-index-finger    # check that other fingers are rejected; deletes the fingerprint if one matches
 hkfg-fingerprint delete right-index-finger
 hkfg-fingerprint sudo on                     # or off
 hkfg-fingerprint repair                      # after a kernel update, if needed

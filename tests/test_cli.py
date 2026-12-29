@@ -34,6 +34,13 @@ class Cli(unittest.TestCase):
         self.err = self.err.getvalue()
         return code
 
+    def test_help_says_check_can_delete(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.main(["--help"])
+        self.assertIn("check that other fingers are rejected; deletes the fingerprint if one "
+                      "matches", " ".join(out.getvalue().split()))
+
     def test_unsafe_is_deleted(self):
         self.assertEqual(self.main("check", *UNSAFE, "ok"), 1)
         self.assertEqual(self.kinds, ["verify"] * 4 + ["delete"])

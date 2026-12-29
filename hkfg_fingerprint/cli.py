@@ -118,7 +118,8 @@ def main(argv=None):
     sub.add_parser("status", help="check the driver and list enrolled fingers")
     for name, text in (("enroll", "enroll a finger"),
                        ("test", "try one scan"),
-                       ("check", "check that other fingers are rejected"),
+                       ("check", "check that other fingers are rejected; "
+                                 "deletes the fingerprint if one matches"),
                        ("delete", "delete a fingerprint")):
         s = sub.add_parser(name, help=text)
         s.add_argument("finger", nargs=None if name == "delete" else "?",
